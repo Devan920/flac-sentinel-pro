@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FLAC Sentinel Pro</string>
+    <string name="playback_channel_name">Bit-Perfect Playback</string>
+    <string name="scan_channel_name">Forensic Library Scanner</string>
+</resources>
