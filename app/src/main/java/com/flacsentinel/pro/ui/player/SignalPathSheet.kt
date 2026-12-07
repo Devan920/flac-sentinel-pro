@@ -46,14 +46,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.PlaybackTelemetry
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.core.model.UsbDacInfo
 import com.flacsentinel.pro.ui.components.HairlineDivider
 import com.flacsentinel.pro.ui.components.LiquidGlassCard
 import com.flacsentinel.pro.ui.components.TelemetryBadge
+import com.flacsentinel.pro.ui.components.formatAuditCodecDisplay
+import com.flacsentinel.pro.ui.components.formatDetectedCutoffSummary
 import com.flacsentinel.pro.ui.components.formatSampleRateKhz
 import com.flacsentinel.pro.ui.components.formatSignedDb
+import com.flacsentinel.pro.ui.components.formatVerdictInspectorLabel
 import com.flacsentinel.pro.ui.theme.SentinelColors
 import com.flacsentinel.pro.ui.theme.SentinelTheme
 import com.flacsentinel.pro.ui.theme.displayLabel
@@ -120,23 +124,43 @@ fun SignalPathModalSheet(
             val bitrateKbps = currentTrack?.bitrateKbps?.takeIf { it > 0 } ?: telemetry.bitrateKbps
             val drScore = currentTrack?.drScore ?: 0
             val rateStr = formatSampleRateKhz(sampleRate)
-            val sourceCodec = detectSourceCodecLabel(currentTrack?.fileName, currentTrack?.documentUri)
+            val sourceCodec = currentTrack?.codec?.ifBlank {
+                detectSourceCodecLabel(currentTrack.fileName, currentTrack.documentUri)
+            } ?: detectSourceCodecLabel(null, null)
+            val codecDisplay = formatAuditCodecDisplay(sourceCodec, currentTrack?.fileName, currentTrack?.documentUri)
             val isUncompressedPcm = (sourceCodec == "WAV" || sourceCodec == "AIFF")
+            val isAlac = (sourceCodec == "ALAC")
+            val isLossyAac = (sourceCodec == "AAC")
+            val trackVerdict = currentTrack?.verdict ?: AuditVerdict.VERIFIED_LOSSLESS
+            val trackVerdictLabel = formatVerdictInspectorLabel(trackVerdict)
+            val trackVerdictColor = when (trackVerdict) {
+                AuditVerdict.VERIFIED_LOSSLESS,
+                AuditVerdict.UNTAGGED -> SentinelColors.BitPerfectEmerald
+                AuditVerdict.FAKE_HIRES_UPSAMPLE,
+                AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> SentinelColors.WarningAmber
+                AuditVerdict.MD5_MISMATCH,
+                AuditVerdict.CRC_ERROR,
+                AuditVerdict.BROKEN_CUE -> SentinelColors.AlertCrimson
+                AuditVerdict.PENDING -> SentinelColors.VerifiedCyan
+            }
 
             // Stage 1: Source
             SignalStageNode(
                 stageNumber = "1",
                 title = "Source",
-                primaryText = "$sourceCodec ($bitDepth-bit / $rateStr / $bitrateKbps kbps / ${if (drScore > 0) "DR$drScore" else "DR--"})",
+                primaryText = "$codecDisplay ($bitDepth-bit / $rateStr / $bitrateKbps kbps / ${if (drScore > 0) "DR$drScore" else "DR--"})",
                 secondaryText = buildString {
                     append(currentTrack?.title ?: "Active Lossless Stream")
+                    if (currentTrack != null) {
+                        append(" · Cutoff: ${formatDetectedCutoffSummary(currentTrack)}")
+                    }
                     if (currentTrack?.isCueVirtualTrack == true) append(" · CUE Virtual Track")
                     if (!currentTrack?.streaminfoMd5.isNullOrBlank()) {
                         append(" · MD5 ${currentTrack?.streaminfoMd5?.take(12)}…")
                     }
                 },
-                statusBadge = "LOSSLESS",
-                accentColor = SentinelColors.VerifiedCyan,
+                statusBadge = trackVerdictLabel,
+                accentColor = trackVerdictColor,
                 icon = Icons.Rounded.Album,
                 showConnectorBelow = true
             )
@@ -146,22 +170,27 @@ fun SignalPathModalSheet(
             SignalStageNode(
                 stageNumber = "2",
                 title = "Decoder",
-                primaryText = if (isUncompressedPcm) {
-                    "Zero-Copy Native PCM (${telemetry.channels}ch · ${bitDepth}-bit $sourceCodec)"
-                } else {
-                    "libFLAC Native PCM (${telemetry.channels}ch · ${bitDepth}-bit Integer)"
+                primaryText = when {
+                    isUncompressedPcm -> "Zero-Copy Native PCM (${telemetry.channels}ch · ${bitDepth}-bit $sourceCodec)"
+                    isAlac -> "Android MediaCodec ALAC Native PCM (${telemetry.channels}ch · ${bitDepth}-bit)"
+                    isLossyAac -> "Android MediaCodec AAC Decoder (${telemetry.channels}ch)"
+                    else -> "libFLAC Native PCM (${telemetry.channels}ch · ${bitDepth}-bit Integer)"
                 },
                 secondaryText = when {
                     isUncompressedPcm -> "Direct chunked $sourceCodec PCM stream (no compression / no MD5 chunk)"
+                    isAlac -> "stsd -> alac lossless stream decoded bit-exact via MediaExtractor + MediaCodec"
+                    isLossyAac -> "Lossy MP4/M4A AAC audio stream"
                     md5Verified -> "PCM frame CRC & STREAMINFO MD5 checksum verified"
                     else -> "Audio frames decoded; STREAMINFO MD5 unverified or mismatched"
                 },
                 statusBadge = when {
                     isUncompressedPcm -> "PCM Native"
+                    isAlac -> "ALAC Lossless"
+                    isLossyAac -> "Lossy AAC"
                     md5Verified -> "MD5 Verified"
                     else -> "MD5 Warning"
                 },
-                accentColor = if (isUncompressedPcm || md5Verified) SentinelColors.BitPerfectEmerald else SentinelColors.AlertCrimson,
+                accentColor = if (isUncompressedPcm || isAlac || md5Verified) SentinelColors.BitPerfectEmerald else SentinelColors.AlertCrimson,
                 icon = Icons.Rounded.Memory,
                 showConnectorBelow = true
             )

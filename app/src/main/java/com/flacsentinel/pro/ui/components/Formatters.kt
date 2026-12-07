@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.ExportFormat
 import com.flacsentinel.pro.core.model.LrcLine
+import com.flacsentinel.pro.core.model.TrackUiModel
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -162,4 +164,62 @@ fun shareExportedFile(context: Context, file: File, format: ExportFormat): Resul
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     context.startActivity(chooser)
+}
+
+fun formatAuditCodecDisplay(
+    codec: String?,
+    fileName: String? = null,
+    documentUri: String? = null
+): String {
+    val norm = codec?.trim().orEmpty().uppercase(Locale.US)
+    val inferred = norm.ifBlank {
+        val path = (fileName?.ifBlank { null } ?: documentUri.orEmpty()).lowercase(Locale.US)
+            .substringBefore('?').substringBefore('#')
+        when {
+            path.endsWith(".m4a") || path.endsWith(".mp4") -> "ALAC"
+            path.endsWith(".wav") || path.endsWith(".wave") -> "WAV"
+            path.endsWith(".aiff") || path.endsWith(".aif") -> "AIFF"
+            else -> "FLAC"
+        }
+    }
+    return when (inferred) {
+        "ALAC" -> "ALAC (Apple Lossless)"
+        "AAC" -> "AAC (Lossy M4A)"
+        "FLAC" -> "FLAC (Free Lossless)"
+        "WAV" -> "WAV (Uncompressed PCM)"
+        "AIFF" -> "AIFF (Apple PCM)"
+        else -> inferred
+    }
+}
+
+fun formatDetectedCutoffSummary(track: TrackUiModel): String {
+    val nyquist = if (track.sampleRate > 0) track.sampleRate * 0.5f else 22_050f
+    val rawRoll = if (track.rollOffHz > 0f) track.rollOffHz else nyquist
+    val clampedRoll = rawRoll.coerceIn(0f, nyquist)
+    val khzStr = String.format(Locale.US, "%.1f kHz", clampedRoll / 1000f)
+    return when (track.verdict) {
+        AuditVerdict.VERIFIED_LOSSLESS -> when {
+            track.sampleRate >= 88_200 -> "$khzStr (True Hi-Res)"
+            clampedRoll >= 20_500f -> "$khzStr (True CD Lossless)"
+            else -> "$khzStr (Lossless Master)"
+        }
+        AuditVerdict.FAKE_HIRES_UPSAMPLE -> "$khzStr (CD Shelf in Hi-Res)"
+        AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> "$khzStr (Lossy Cutoff)"
+        AuditVerdict.MD5_MISMATCH,
+        AuditVerdict.CRC_ERROR,
+        AuditVerdict.BROKEN_CUE -> "$khzStr (Stream Warning)"
+        AuditVerdict.UNTAGGED -> "$khzStr (True Lossless)"
+        AuditVerdict.PENDING -> "Pending Audit"
+    }
+}
+
+fun formatVerdictInspectorLabel(verdict: AuditVerdict): String = when (verdict) {
+    AuditVerdict.VERIFIED_LOSSLESS -> "VERIFIED LOSSLESS"
+    AuditVerdict.FAKE_HIRES_UPSAMPLE,
+    AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> "UPSAMPLED"
+    AuditVerdict.MD5_MISMATCH -> "MD5 MISMATCH"
+    AuditVerdict.CRC_ERROR -> "CRC ERROR"
+    AuditVerdict.BROKEN_CUE -> "BROKEN CUE"
+    AuditVerdict.UNTAGGED -> "VERIFIED LOSSLESS"
+    AuditVerdict.PENDING -> "PENDING"
 }

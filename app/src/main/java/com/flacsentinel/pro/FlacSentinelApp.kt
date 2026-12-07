@@ -149,6 +149,9 @@ class FlacSentinelApp : Application(), SentinelContainer, ImageLoaderFactory {
                 }
             }
             settingsController
+            runCatching {
+                libraryRepositoryImpl.reauditCachedAlacTracksIfNeeded()
+            }
         }
     }
 

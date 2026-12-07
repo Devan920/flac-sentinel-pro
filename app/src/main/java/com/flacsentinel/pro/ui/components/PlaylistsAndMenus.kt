@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,8 +75,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.PlaylistUiModel
 import com.flacsentinel.pro.core.model.TrackUiModel
+import java.util.Locale
 
 private val EmeraldAccent = Color(0xFF1ED760)
 private val SheetSurfaceColor = Color(0xFF111824)
@@ -169,6 +172,7 @@ fun TrackOverflowDropdownMenu(
     onPlayNext: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onInspectSpectrum: (() -> Unit)? = null,
+    onShowAuditDetails: (() -> Unit)? = null,
     onEditTags: (() -> Unit)? = null,
     onRemoveFromPlaylist: (() -> Unit)? = null
 ) {
@@ -205,6 +209,22 @@ fun TrackOverflowDropdownMenu(
                 onAddToPlaylist()
             }
         )
+        if (onShowAuditDetails != null) {
+            DropdownMenuItem(
+                text = { Text("Audit Telemetry", color = Color.White) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Verified,
+                        contentDescription = null,
+                        tint = EmeraldAccent
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onShowAuditDetails()
+                }
+            )
+        }
         if (onInspectSpectrum != null) {
             DropdownMenuItem(
                 text = { Text("Inspect Spectrogram", color = Color.White) },
@@ -497,4 +517,163 @@ fun PlaylistNameDialog(
             }
         }
     )
+}
+
+@Composable
+fun TrackAuditDetailsDialog(
+    track: TrackUiModel,
+    onInspectSpectrogram: (() -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val verdict = track.verdict
+    val verdictText = formatVerdictInspectorLabel(verdict)
+    val verdictColor = when (verdict) {
+        AuditVerdict.VERIFIED_LOSSLESS,
+        AuditVerdict.UNTAGGED -> EmeraldAccent
+        AuditVerdict.FAKE_HIRES_UPSAMPLE,
+        AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> Color(0xFFFFB454)
+        AuditVerdict.MD5_MISMATCH,
+        AuditVerdict.CRC_ERROR,
+        AuditVerdict.BROKEN_CUE -> Color(0xFFFF6B81)
+        AuditVerdict.PENDING -> Color.White.copy(alpha = 0.65f)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF141D2A),
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Track Audit Telemetry",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
+                Text(
+                    text = track.title.ifBlank { track.fileName },
+                    color = Color.White.copy(alpha = 0.65f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AuditMetricRow(
+                    label = "Codec",
+                    value = formatAuditCodecDisplay(track.codec, track.fileName, track.documentUri),
+                    valueColor = Color.White
+                )
+                AuditMetricRow(
+                    label = "Detected Nyquist Cutoff",
+                    value = formatDetectedCutoffSummary(track),
+                    valueColor = verdictColor
+                )
+                AuditMetricRow(
+                    label = "Stream Format",
+                    value = "${formatBitDepthSampleRate(track.bitDepth, track.sampleRate)} • ${track.channels}ch • ${track.bitrateKbps} kbps",
+                    valueColor = Color.White.copy(alpha = 0.90f)
+                )
+                if (track.sampleRate >= 88_200) {
+                    AuditMetricRow(
+                        label = "Ultrasonic Floor (>24 kHz)",
+                        value = formatSignedDb(track.ultrasonicNoiseFloorDb),
+                        valueColor = if (track.ultrasonicNoiseFloorDb >= -105f) EmeraldAccent else Color(0xFFFFB454)
+                    )
+                }
+                AuditMetricRow(
+                    label = "Dynamic Range / LUFS",
+                    value = buildString {
+                        append(if (track.drScore > 0) "DR${track.drScore}" else "DR--")
+                        append(String.format(Locale.US, " • %.1f LUFS", track.integratedLufs))
+                    },
+                    valueColor = Color.White.copy(alpha = 0.88f)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Verdict",
+                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.60f),
+                        fontWeight = FontWeight.Medium
+                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = verdictColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, verdictColor.copy(alpha = 0.50f))
+                    ) {
+                        Text(
+                            text = verdictText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = verdictColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (onInspectSpectrogram != null) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onInspectSpectrogram()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = Color(0xFF06080C)
+                    )
+                ) {
+                    Text("Spectrogram", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    onClick = onDismiss,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = Color(0xFF06080C)
+                    )
+                ) {
+                    Text("Close", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            if (onInspectSpectrogram != null) {
+                TextButton(onClick = onDismiss) {
+                    Text("Close", color = Color.White.copy(alpha = 0.75f))
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun AuditMetricRow(
+    label: String,
+    value: String,
+    valueColor: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = Color.White.copy(alpha = 0.56f),
+            fontWeight = FontWeight.Medium
+        )
+        Text(
+            text = value,
+            fontSize = 13.sp,
+            color = valueColor,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
 }

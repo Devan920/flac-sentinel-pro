@@ -120,13 +120,67 @@ inline int32_t clampToBitDepth(int64_t val, int32_t bps) noexcept {
 }
 
 #ifdef __ANDROID__
+bool parseAlacSpecificConfig(
+    const uint8_t* raw,
+    size_t len,
+    int32_t& outBitsPerSample,
+    int32_t& outChannels,
+    int32_t& outSampleRate) noexcept {
+    if (!raw || len < 24) return false;
+    const uint8_t* cfg = nullptr;
+    if (len >= 36 && raw[4] == 'a' && raw[5] == 'l' && raw[6] == 'a' && raw[7] == 'c') {
+        cfg = raw + 12; // 8-byte atom hdr + 4-byte fullbox version/flags
+    } else if (len >= 28 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0) {
+        cfg = raw + 4; // 4-byte fullbox version/flags
+    } else {
+        cfg = raw;
+    }
+    if (static_cast<size_t>((cfg - raw) + 24) > len) return false;
+
+    const int32_t bitDepth = static_cast<int32_t>(cfg[5]);
+    const int32_t channels = static_cast<int32_t>(cfg[9]);
+    const uint32_t sr = (static_cast<uint32_t>(cfg[20]) << 24) |
+                        (static_cast<uint32_t>(cfg[21]) << 16) |
+                        (static_cast<uint32_t>(cfg[22]) << 8) |
+                        static_cast<uint32_t>(cfg[23]);
+
+    if (bitDepth == 8 || bitDepth == 16 || bitDepth == 20 || bitDepth == 24 || bitDepth == 32) {
+        outBitsPerSample = bitDepth;
+    }
+    if (channels >= 1 && channels <= 8) {
+        outChannels = channels;
+    }
+    if (sr >= 8000u && sr <= 384000u) {
+        outSampleRate = static_cast<int32_t>(sr);
+    }
+    return true;
+}
+
+AMediaCodec* createCodecPreferSoftwareOrFallback(const char* mime, bool isAlac) {
+    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    if (codec) return codec;
+    if (isAlac) {
+        static constexpr const char* kFallbackAlacDecoders[] = {
+            "c2.vivo.alac.decoder",
+            "c2.android.alac.decoder",
+            "c2.qti.alac.sw.decoder"
+        };
+        for (const char* name : kFallbackAlacDecoders) {
+            codec = AMediaCodec_createCodecByName(name);
+            if (codec) return codec;
+        }
+    }
+    return nullptr;
+}
+
 AMediaCodec* tryStartDecoder(
     const char* mime,
+    bool isAlac,
     AMediaExtractor* extractor,
     size_t trackIdx,
     int32_t requestedPcmEncoding,
     int32_t& outActualEncoding) {
-    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    AMediaCodec* codec = createCodecPreferSoftwareOrFallback(mime, isAlac);
     if (!codec) return nullptr;
 
     AMediaFormat* fmt = AMediaExtractor_getTrackFormat(extractor, trackIdx);
@@ -151,7 +205,7 @@ AMediaCodec* tryStartDecoder(
         return nullptr;
     }
 
-    outActualEncoding = kAndroidPcm16;
+    outActualEncoding = (requestedPcmEncoding > 0) ? requestedPcmEncoding : kAndroidPcm16;
     if (AMediaFormat* outFmt = AMediaCodec_getOutputFormat(codec)) {
         int32_t enc = 0;
         if (AMediaFormat_getInt32(outFmt, AMEDIAFORMAT_KEY_PCM_ENCODING, &enc)) {
@@ -243,6 +297,9 @@ bool AlacReader::open(int fd) {
     int32_t extChannels = 0;
     int64_t extDurationUs = 0;
     int32_t extBits = 0;
+    int32_t csdBits = 0;
+    int32_t csdCh = 0;
+    int32_t csdSr = 0;
 
     for (size_t i = 0; i < trackCount; ++i) {
         AMediaFormat* fmt = AMediaExtractor_getTrackFormat(extractor, i);
@@ -259,6 +316,12 @@ bool AlacReader::open(int fd) {
                 AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &extChannels);
                 AMediaFormat_getInt64(fmt, AMEDIAFORMAT_KEY_DURATION, &extDurationUs);
                 AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_BITS_PER_SAMPLE, &extBits);
+                void* csdBuf = nullptr;
+                size_t csdLen = 0;
+                if (isAlacMime && AMediaFormat_getBuffer(fmt, "csd-0", &csdBuf, &csdLen)) {
+                    parseAlacSpecificConfig(
+                        static_cast<const uint8_t*>(csdBuf), csdLen, csdBits, csdCh, csdSr);
+                }
                 if (isAlacMime) {
                     tagIsAlac = true;
                     info_.container = AudioContainerType::ALAC;
@@ -280,10 +343,10 @@ bool AlacReader::open(int fd) {
         return false;
     }
 
-    const int32_t finalSr = (extSampleRate > 0) ? extSampleRate : tagSampleRate;
-    const int32_t finalCh = (extChannels > 0) ? extChannels : tagChannels;
-    int32_t finalBps = (extBits > 0) ? extBits : tagBitsPerSample;
-    if (finalBps != 8 && finalBps != 16 && finalBps != 24 && finalBps != 32) {
+    const int32_t finalSr = (csdSr > 0) ? csdSr : ((extSampleRate > 0) ? extSampleRate : tagSampleRate);
+    const int32_t finalCh = (csdCh > 0) ? csdCh : ((extChannels > 0) ? extChannels : tagChannels);
+    int32_t finalBps = (csdBits > 0) ? csdBits : ((extBits > 0) ? extBits : tagBitsPerSample);
+    if (finalBps != 8 && finalBps != 16 && finalBps != 20 && finalBps != 24 && finalBps != 32) {
         finalBps = 16;
     }
 
@@ -295,22 +358,24 @@ bool AlacReader::open(int fd) {
     int32_t actualEnc = kAndroidPcm16;
     AMediaCodec* codec = nullptr;
     if (finalBps > 16) {
-        constexpr int32_t kHiResPrefs[] = {kAndroidPcm32, kAndroidPcmFloat, kAndroidPcm24Packed, -1};
+        constexpr int32_t kHiResPrefs[] = {kAndroidPcm24Packed, kAndroidPcmFloat, kAndroidPcm32, -1};
         for (int32_t pref : kHiResPrefs) {
             codec = tryStartDecoder(
-                selectedMime.c_str(), extractor, static_cast<size_t>(selectedTrack), pref, actualEnc);
+                selectedMime.c_str(), tagIsAlac, extractor, static_cast<size_t>(selectedTrack), pref, actualEnc);
             if (codec) break;
         }
     } else {
-        constexpr int32_t kStdPrefs[] = {kAndroidPcm16, -1};
+        constexpr int32_t kStdPrefs[] = {kAndroidPcm16, kAndroidPcmFloat, -1};
         for (int32_t pref : kStdPrefs) {
             codec = tryStartDecoder(
-                selectedMime.c_str(), extractor, static_cast<size_t>(selectedTrack), pref, actualEnc);
+                selectedMime.c_str(), tagIsAlac, extractor, static_cast<size_t>(selectedTrack), pref, actualEnc);
             if (codec) break;
         }
     }
 
     if (!codec) {
+        LOGW("AlacReader failed to start MediaCodec for mime=%s sr=%d ch=%d bps=%d",
+             selectedMime.c_str(), finalSr, finalCh, finalBps);
         AMediaExtractor_delete(extractor);
         return false;
     }
@@ -318,10 +383,13 @@ bool AlacReader::open(int fd) {
     extractor_ = extractor;
     codec_ = codec;
     pcmEncoding_ = actualEnc;
+    decodedChannels_ = finalCh;
+    durationUs_ = (extDurationUs > 0) ? extDurationUs : (tagDurationMs > 0 ? tagDurationMs * 1000LL : 0LL);
     fd_ = fd;
     opened_ = true;
     inputEos_ = false;
     outputEos_ = false;
+    outputFormatVerified_ = false;
     currentFrame_ = 0;
     skipFramesAfterSeek_ = 0;
     pendingPcm_.clear();
@@ -329,19 +397,20 @@ bool AlacReader::open(int fd) {
 
     info_.sampleRate = finalSr;
     info_.channels = finalCh;
-    info_.bitsPerSample = finalBps;
+    info_.bitsPerSample = (finalBps == 20) ? 24 : finalBps;
     info_.validBitsPerSample = finalBps;
-    info_.blockAlign = finalCh * ((finalBps + 7) / 8);
+    info_.blockAlign = finalCh * ((info_.bitsPerSample + 7) / 8);
     info_.isFloat = false;
     info_.isBigEndian = false;
 
     uint64_t totalFrames = 0;
-    if (extDurationUs > 0) {
-        totalFrames = (static_cast<uint64_t>(extDurationUs) * static_cast<uint64_t>(finalSr)) / 1000000ULL;
-    } else if (tagDurationMs > 0) {
-        totalFrames = (static_cast<uint64_t>(tagDurationMs) * static_cast<uint64_t>(finalSr)) / 1000ULL;
+    if (durationUs_ > 0) {
+        totalFrames = (static_cast<uint64_t>(durationUs_) * static_cast<uint64_t>(finalSr)) / 1000000ULL;
     }
     info_.totalFrames = totalFrames;
+    LOGI("AlacReader opened mime=%s codec=%s sr=%d ch=%d bps=%d durMs=%lld initEnc=%d",
+         selectedMime.c_str(), codecName_.c_str(), finalSr, finalCh, info_.bitsPerSample,
+         static_cast<long long>(durationUs_ / 1000LL), pcmEncoding_);
     return true;
 #else
     return false;
@@ -362,8 +431,11 @@ void AlacReader::close() noexcept {
 #endif
     fd_ = -1;
     opened_ = false;
+    decodedChannels_ = 2;
+    durationUs_ = 0;
     inputEos_ = false;
     outputEos_ = false;
+    outputFormatVerified_ = false;
     skipFramesAfterSeek_ = 0;
     currentFrame_ = 0;
     pendingPcm_.clear();
@@ -371,16 +443,14 @@ void AlacReader::close() noexcept {
     info_ = {};
 }
 
-bool AlacReader::seekFrame(uint64_t frameIndex) noexcept {
+bool AlacReader::seekUs(int64_t targetUs) noexcept {
     if (!opened_ || !extractor_ || !codec_ || info_.sampleRate <= 0) return false;
 #ifdef __ANDROID__
-    const uint64_t clamped = (info_.totalFrames > 0)
-        ? std::min(frameIndex, info_.totalFrames)
-        : frameIndex;
-    const int64_t targetUs = static_cast<int64_t>(
-        (clamped * 1000000ULL) / static_cast<uint64_t>(info_.sampleRate));
+    const int64_t maxUs = (durationUs_ > 0) ? durationUs_ : targetUs;
+    const int64_t clampedUs = std::clamp<int64_t>(targetUs, 0LL, std::max<int64_t>(0LL, maxUs));
+    const uint64_t targetFrame = (static_cast<uint64_t>(clampedUs) * static_cast<uint64_t>(info_.sampleRate)) / 1000000ULL;
 
-    AMediaExtractor_seekTo(extractor_, targetUs, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+    AMediaExtractor_seekTo(extractor_, clampedUs, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
     AMediaCodec_flush(codec_);
     pendingPcm_.clear();
     pendingCursor_ = 0;
@@ -388,17 +458,29 @@ bool AlacReader::seekFrame(uint64_t frameIndex) noexcept {
     outputEos_ = false;
 
     const int64_t sampleTimeUs = AMediaExtractor_getSampleTime(extractor_);
-    if (sampleTimeUs >= 0 && sampleTimeUs < targetUs) {
+    if (sampleTimeUs >= 0 && sampleTimeUs < clampedUs) {
         const uint64_t decodedAt = (static_cast<uint64_t>(sampleTimeUs) * static_cast<uint64_t>(info_.sampleRate)) / 1000000ULL;
-        skipFramesAfterSeek_ = (clamped > decodedAt) ? (clamped - decodedAt) : 0ULL;
+        skipFramesAfterSeek_ = (targetFrame > decodedAt) ? (targetFrame - decodedAt) : 0ULL;
     } else {
         skipFramesAfterSeek_ = 0ULL;
     }
-    currentFrame_ = clamped;
+    currentFrame_ = targetFrame;
     return true;
 #else
     return false;
 #endif
+}
+
+bool AlacReader::seekFrame(uint64_t frameIndex) noexcept {
+    if (!opened_ || info_.sampleRate <= 0) return false;
+    const uint64_t clamped = (info_.totalFrames > 0)
+        ? std::min(frameIndex, info_.totalFrames)
+        : frameIndex;
+    const int64_t targetUs = static_cast<int64_t>(
+        (clamped * 1000000ULL) / static_cast<uint64_t>(info_.sampleRate));
+    if (!seekUs(targetUs)) return false;
+    currentFrame_ = clamped;
+    return true;
 }
 
 void AlacReader::appendDecodedOutput(const uint8_t* data, size_t bytes) {
@@ -502,64 +584,88 @@ void AlacReader::appendDecodedOutput(const uint8_t* data, size_t bytes) {
     }
 }
 
-bool AlacReader::pumpCodecOnce() {
+void AlacReader::refreshOutputFormatLocked() noexcept {
+#ifdef __ANDROID__
+    if (!codec_) return;
+    if (AMediaFormat* outFmt = AMediaCodec_getOutputFormat(codec_)) {
+        int32_t enc = 0;
+        if (AMediaFormat_getInt32(outFmt, AMEDIAFORMAT_KEY_PCM_ENCODING, &enc) && enc > 0) {
+            pcmEncoding_ = enc;
+        }
+        int32_t ch = 0;
+        if (AMediaFormat_getInt32(outFmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &ch) && ch > 0) {
+            decodedChannels_ = ch;
+            info_.channels = ch;
+        }
+        AMediaFormat_delete(outFmt);
+    }
+    outputFormatVerified_ = true;
+#endif
+}
+
+bool AlacReader::pumpCodecOnce(bool& outHadActivity) {
+    outHadActivity = false;
 #ifdef __ANDROID__
     if (!opened_ || !extractor_ || !codec_ || outputEos_) return false;
 
-    if (!inputEos_) {
-        const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(codec_, 5000);
-        if (inIdx >= 0) {
-            size_t inCap = 0;
-            uint8_t* inBuf = AMediaCodec_getInputBuffer(codec_, static_cast<size_t>(inIdx), &inCap);
-            if (inBuf && inCap > 0) {
-                const ssize_t sampleSize = AMediaExtractor_readSampleData(extractor_, inBuf, inCap);
-                if (sampleSize < 0) {
-                    AMediaCodec_queueInputBuffer(
-                        codec_, static_cast<size_t>(inIdx), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
-                    inputEos_ = true;
-                } else {
-                    const int64_t pts = std::max<int64_t>(0, AMediaExtractor_getSampleTime(extractor_));
-                    AMediaCodec_queueInputBuffer(
-                        codec_,
-                        static_cast<size_t>(inIdx),
-                        0,
-                        static_cast<size_t>(sampleSize),
-                        static_cast<uint64_t>(pts),
-                        0);
-                    AMediaExtractor_advance(extractor_);
-                }
+    for (int inp = 0; inp < 4 && !inputEos_; ++inp) {
+        const int64_t waitUs = (inp == 0) ? 3000LL : 0LL;
+        const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(codec_, waitUs);
+        if (inIdx < 0) break;
+
+        outHadActivity = true;
+        size_t inCap = 0;
+        uint8_t* inBuf = AMediaCodec_getInputBuffer(codec_, static_cast<size_t>(inIdx), &inCap);
+        if (inBuf && inCap > 0) {
+            const ssize_t sampleSize = AMediaExtractor_readSampleData(extractor_, inBuf, inCap);
+            if (sampleSize < 0) {
+                AMediaCodec_queueInputBuffer(
+                    codec_, static_cast<size_t>(inIdx), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+                inputEos_ = true;
+            } else {
+                const int64_t pts = std::max<int64_t>(0, AMediaExtractor_getSampleTime(extractor_));
+                AMediaCodec_queueInputBuffer(
+                    codec_,
+                    static_cast<size_t>(inIdx),
+                    0,
+                    static_cast<size_t>(sampleSize),
+                    static_cast<uint64_t>(pts),
+                    0);
+                AMediaExtractor_advance(extractor_);
             }
         }
     }
 
-    AMediaCodecBufferInfo bufInfo{};
-    const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codec_, &bufInfo, 10000);
-    if (outIdx >= 0) {
-        size_t outCap = 0;
-        const uint8_t* outBuf = AMediaCodec_getOutputBuffer(codec_, static_cast<size_t>(outIdx), &outCap);
-        if (outBuf && bufInfo.size > 0) {
-            const size_t offset = static_cast<size_t>(std::max<int32_t>(0, bufInfo.offset));
-            const size_t avail = (offset < outCap) ? std::min<size_t>(bufInfo.size, outCap - offset) : 0;
-            if (avail > 0) {
-                appendDecodedOutput(outBuf + offset, avail);
+    for (int outIter = 0; outIter < 8 && !outputEos_; ++outIter) {
+        AMediaCodecBufferInfo bufInfo{};
+        const int64_t waitUs = (outIter == 0) ? 8000LL : 0LL;
+        const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codec_, &bufInfo, waitUs);
+        if (outIdx >= 0) {
+            outHadActivity = true;
+            if (!outputFormatVerified_) {
+                refreshOutputFormatLocked();
             }
-        }
-        AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
-        if (bufInfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-            outputEos_ = true;
-        }
-        return true;
-    } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-        if (AMediaFormat* outFmt = AMediaCodec_getOutputFormat(codec_)) {
-            int32_t enc = 0;
-            if (AMediaFormat_getInt32(outFmt, AMEDIAFORMAT_KEY_PCM_ENCODING, &enc)) {
-                pcmEncoding_ = enc;
+            size_t outCap = 0;
+            const uint8_t* outBuf = AMediaCodec_getOutputBuffer(codec_, static_cast<size_t>(outIdx), &outCap);
+            if (outBuf && bufInfo.size > 0) {
+                const size_t offset = static_cast<size_t>(std::max<int32_t>(0, bufInfo.offset));
+                const size_t avail = (offset < outCap) ? std::min<size_t>(bufInfo.size, outCap - offset) : 0;
+                if (avail > 0) {
+                    appendDecodedOutput(outBuf + offset, avail);
+                }
             }
-            AMediaFormat_delete(outFmt);
+            AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
+            if (bufInfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+                outputEos_ = true;
+            }
+        } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+            outHadActivity = true;
+            refreshOutputFormatLocked();
+        } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+            outHadActivity = true;
+        } else {
+            break;
         }
-        return true;
-    } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-        return true;
     }
     return !outputEos_;
 #else
@@ -574,12 +680,13 @@ size_t AlacReader::readFramesInt32(int32_t* outInterleaved, size_t maxFrames) {
     const size_t wantSamples = maxFrames * ch;
 
     int stallCount = 0;
-    while ((pendingPcm_.size() - pendingCursor_) < wantSamples && !outputEos_ && stallCount < 64) {
+    while ((pendingPcm_.size() - pendingCursor_) < wantSamples && !outputEos_ && stallCount < 250) {
         const size_t before = pendingPcm_.size();
-        const bool progressed = pumpCodecOnce();
-        if (pendingPcm_.size() > before) {
+        bool hadActivity = false;
+        const bool keepGoing = pumpCodecOnce(hadActivity);
+        if (pendingPcm_.size() > before || hadActivity) {
             stallCount = 0;
-        } else if (!progressed) {
+        } else if (!keepGoing) {
             break;
         } else {
             ++stallCount;

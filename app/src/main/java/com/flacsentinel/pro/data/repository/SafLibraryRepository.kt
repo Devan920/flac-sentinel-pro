@@ -369,6 +369,130 @@ class SafLibraryRepository(
         }
     }
 
+    /**
+     * Automatically re-audits cached `.m4a` / `.mp4` / `ALAC` tracks in Room once on v2.0.1+ upgrade
+     * so tracks falsely flagged as `UPSAMPLED` under pre-v2.0.1 spectral thresholds refresh seamlessly
+     * without delaying initial UI load or wiping user-edited tags/covers.
+     */
+    suspend fun reauditCachedAlacTracksIfNeeded() = withContext(boundedIoDispatcher) {
+        val prefs = appContext.getSharedPreferences(PREFS_SETTINGS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_ALAC_SPECTRAL_AUDIT_VERSION, 1) >= CURRENT_ALAC_SPECTRAL_AUDIT_VERSION) {
+            return@withContext
+        }
+        if (!NativeAudioBridge.isNativeLoaded) {
+            return@withContext
+        }
+        NativeAudioBridge.nativeInitAuditor(DEFAULT_CONCURRENCY)
+
+        scanMutex.withLock {
+            if (prefs.getInt(KEY_ALAC_SPECTRAL_AUDIT_VERSION, 1) >= CURRENT_ALAC_SPECTRAL_AUDIT_VERSION) {
+                return@withLock
+            }
+            val candidates = libraryDao.getCachedM4aTracksSnapshot()
+            if (candidates.isEmpty()) {
+                prefs.edit().putInt(KEY_ALAC_SPECTRAL_AUDIT_VERSION, CURRENT_ALAC_SPECTRAL_AUDIT_VERSION).apply()
+                return@withLock
+            }
+
+            _scanProgress.update {
+                ScanProgress(
+                    isScanning = true,
+                    totalDiscovered = candidates.size,
+                    scannedCount = 0,
+                    currentFileName = "Re-auditing ALAC spectral integrity..."
+                )
+            }
+
+            try {
+                val updated = mutableListOf<TrackEntity>()
+                val toDeleteIds = mutableListOf<Long>()
+                val nowMs = System.currentTimeMillis()
+                var done = 0
+                var allProcessed = true
+
+                for (existing in candidates) {
+                    val uri = runCatching { Uri.parse(existing.documentUri) }.getOrNull()
+                    if (uri == null) {
+                        done++
+                        continue
+                    }
+                    val audit = try {
+                        appContext.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            NativeAudioBridge.nativeAuditFlacFd(pfd.detachFd())
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    done++
+
+                    if (audit != null && audit.errorMessage.isNullOrBlank()) {
+                        val detectedCodec = audit.codec.ifBlank { inferCodecFromFilename(existing.fileName, existing.documentUri) }
+                        if (detectedCodec == "AAC" && !includeLossyM4a) {
+                            toDeleteIds += existing.id
+                        } else {
+                            val resolvedVerdict = if (!autoVerifySpectralIntegrity &&
+                                (audit.verdict == AuditVerdict.FAKE_HIRES_UPSAMPLE ||
+                                    audit.verdict == AuditVerdict.LOSSY_TRANSCODE_SUSPECT)
+                            ) {
+                                AuditVerdict.VERIFIED_LOSSLESS
+                            } else {
+                                audit.verdict
+                            }
+                            updated += existing.copy(
+                                codec = detectedCodec,
+                                sampleRate = audit.sampleRate.takeIf { it > 0 } ?: existing.sampleRate,
+                                bitDepth = audit.bitDepth.takeIf { it > 0 } ?: existing.bitDepth,
+                                channels = audit.channels.takeIf { it > 0 } ?: existing.channels,
+                                totalSamples = audit.totalSamples.takeIf { it > 0L } ?: existing.totalSamples,
+                                bitrateKbps = audit.bitrateKbps.takeIf { it > 0 } ?: existing.bitrateKbps,
+                                durationMs = audit.durationMs.takeIf { it > 0L } ?: existing.durationMs,
+                                rollOffHz = audit.rollOffHz,
+                                ultrasonicNoiseFloorDb = audit.ultrasonicNoiseFloorDb,
+                                highFreqSlopeDbPerOct = audit.highFreqSlopeDbPerOct,
+                                integratedLufs = audit.integratedLufs,
+                                truePeakDbtp = audit.truePeakDbtp,
+                                drScore = audit.drScore.takeIf { it > 0 } ?: existing.drScore,
+                                drPeakToRmsDb = audit.drPeakToRmsDb,
+                                verdict = resolvedVerdict.name,
+                                auditedAtMs = nowMs
+                            )
+                        }
+                    } else if (audit == null) {
+                        allProcessed = false
+                    }
+
+                    if (updated.size >= UPSERT_BATCH_SIZE) {
+                        libraryDao.upsertTracks(updated.toList())
+                        updated.clear()
+                    }
+                    _scanProgress.update { p ->
+                        p.copy(
+                            scannedCount = done,
+                            auditedCount = done,
+                            currentFileName = existing.fileName
+                        )
+                    }
+                }
+
+                if (updated.isNotEmpty()) {
+                    libraryDao.upsertTracks(updated.toList())
+                }
+                if (toDeleteIds.isNotEmpty()) {
+                    toDeleteIds.chunked(500).forEach { chunk ->
+                        libraryDao.deleteTracksByIds(chunk)
+                    }
+                }
+                if (allProcessed) {
+                    prefs.edit().putInt(KEY_ALAC_SPECTRAL_AUDIT_VERSION, CURRENT_ALAC_SPECTRAL_AUDIT_VERSION).apply()
+                }
+            } finally {
+                _scanProgress.update {
+                    it.copy(isScanning = false, currentFileName = "", throttledReason = null)
+                }
+            }
+        }
+    }
+
     override suspend fun removeScanRoot(treeUri: Uri) = withContext(boundedIoDispatcher) {
         val treeStr = treeUri.toString()
         val cueSheets = cueSheetDao.observeAllCueSheetsSnapshotOrEmpty(treeStr)
@@ -552,6 +676,9 @@ class SafLibraryRepository(
                 }.joinAll()
             }
 
+            val prefs = appContext.getSharedPreferences(PREFS_SETTINGS_NAME, Context.MODE_PRIVATE)
+            val needsAlacReaudit = prefs.getInt(KEY_ALAC_SPECTRAL_AUDIT_VERSION, 1) < CURRENT_ALAC_SPECTRAL_AUDIT_VERSION
+
             for (idx in snapshot.flacFiles.indices) {
                 val file = snapshot.flacFiles[idx]
                 val uriStr = file.uri.toString()
@@ -568,8 +695,15 @@ class SafLibraryRepository(
 
                 if (isUnchanged) {
                     val existingEntity = existingTracksMap[cached!!.documentUri]
+                    val isM4aFile = file.fileName.lowercase(Locale.US).let { it.endsWith(".m4a") || it.endsWith(".mp4") }
+                    val forceReauditAlac = needsAlacReaudit && existingEntity != null &&
+                        (isM4aFile || existingEntity.codec.equals("ALAC", ignoreCase = true)) &&
+                        (existingEntity.verdict == AuditVerdict.FAKE_HIRES_UPSAMPLE.name ||
+                            existingEntity.verdict == AuditVerdict.LOSSY_TRANSCODE_SUSPECT.name)
                     val dirCover = snapshot.coverByDir[file.relativeDir].orEmpty()
-                    if (existingEntity != null && existingEntity.codec == "AAC" && !includeLossyM4a) {
+                    if (forceReauditAlac) {
+                        pendingToAudit += file to headerHash
+                    } else if (existingEntity != null && existingEntity.codec == "AAC" && !includeLossyM4a) {
                         // Drop previously indexed lossy M4A if user disabled lossy M4A inclusion
                         activeUris.remove(uriStr)
                     } else if (existingEntity != null) {
@@ -1274,6 +1408,9 @@ class SafLibraryRepository(
         private const val NOW_PLAYING_ART_PX = 800
         private const val THUMB_PREFIX = "thumb_"
         private const val ART800_PREFIX = "art800_"
+        private const val PREFS_SETTINGS_NAME = "flac_sentinel_settings"
+        private const val KEY_ALAC_SPECTRAL_AUDIT_VERSION = "alac_spectral_reaudit_version"
+        private const val CURRENT_ALAC_SPECTRAL_AUDIT_VERSION = 2
 
         fun resolveNowPlayingArtUri(coverArtUri: String): String {
             if (coverArtUri.isBlank()) return ""

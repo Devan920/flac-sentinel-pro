@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <vector>
 
@@ -27,6 +28,10 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr int kAuditFftSize = 4096;
 constexpr int kAuditFftBins = kAuditFftSize / 2 + 1; // 2049
 constexpr int kNumAuditWindows = 12;
+
+// Serialize ALAC MediaCodec instances in background auditor/spectrogram calls so Qualcomm C2
+// max-concurrent-instances=2 limit always reserves a clean slot for live playback.
+std::mutex gAlacCodecMutex;
 
 thread_local bool t_isPoolWorker = false;
 
@@ -223,6 +228,9 @@ struct SpectralAnalysisOutput {
     float rollOffHz = 0.0f;
     float ultrasonicNoiseFloorDb = -120.0f;
     float highFreqSlopeDbPerOct = 0.0f;
+    float above205PeakDb = -140.0f;
+    float ultrasonicPeakDb = -140.0f;
+    bool hasSharpCdShelf = false;
     bool isLossyTranscodeSuspect = false;
     bool isFakeHiResUpsample = false;
 };
@@ -256,14 +264,36 @@ SpectralAnalysisOutput analyzePowerSpectrum(
         return static_cast<float>(10.0 * std::log10(std::max(mean, 1e-15)));
     };
 
+    auto bandPeakSubbandDb = [&](float fStartHz, float fEndHz, float bandWidthHz) -> float {
+        if (fEndHz <= fStartHz) return -140.0f;
+        float best = -140.0f;
+        const float step = std::max(250.0f, bandWidthHz * 0.5f);
+        for (float f = fStartHz; f < fEndHz; f += step) {
+            float top = std::min(fEndHz, f + bandWidthHz);
+            if (top > f) {
+                best = std::max(best, bandMeanDb(f, top));
+            }
+        }
+        return best;
+    };
+
     const float audibleEnergyDb = bandMeanDb(1000.0f, std::min(20000.0f, nyquist - 300.0f));
     const float midEnergyDb = bandMeanDb(1000.0f, std::min(14000.0f, nyquist * 0.65f));
 
-    if (nyquist > 22250.0f) {
-        out.ultrasonicNoiseFloorDb = bandMeanDb(
-            22050.0f, std::min(nyquist - 400.0f, 48000.0f));
+    if (nyquist > 24500.0f) {
+        const float ultEnd = std::min(nyquist - 500.0f, 48000.0f);
+        out.ultrasonicNoiseFloorDb = bandMeanDb(24000.0f, ultEnd);
+        out.ultrasonicPeakDb = bandPeakSubbandDb(24000.0f, ultEnd, 1000.0f);
     } else {
         out.ultrasonicNoiseFloorDb = -120.0f;
+        out.ultrasonicPeakDb = -120.0f;
+    }
+
+    if (nyquist > 20750.0f) {
+        const float hiEnd = std::min(nyquist - 250.0f, 23200.0f);
+        out.above205PeakDb = std::max(
+            bandMeanDb(20500.0f, hiEnd),
+            bandPeakSubbandDb(20500.0f, hiEnd, 400.0f));
     }
 
     // High-frequency slope via linear regression of band dB vs log2(f) across [8 kHz, min(0.95*Nyq, 22 kHz)]
@@ -291,32 +321,14 @@ SpectralAnalysisOutput analyzePowerSpectrum(
         }
     }
 
-    // If track is effectively silent, don't misclassify noise floor as transcode/fake.
+    // If track/window is silent, don't misclassify silence/noise floor as transcode/upsample.
     if (audibleEnergyDb < -78.0f) {
         out.rollOffHz = nyquist;
         return out;
     }
 
-    // 1. Detect brick-wall shelf cutoff in [14 kHz .. min(Nyq - 400, 21 kHz)]
-    float bestShelfFreq = 0.0f;
-    float bestShelfDrop = 0.0f;
-    const float maxShelfSearch = std::min(nyquist - 450.0f, 21000.0f);
-    for (float fc = 14000.0f; fc <= maxShelfSearch; fc += 250.0f) {
-        float eBelow = bandMeanDb(fc - 2500.0f, fc - 350.0f);
-        float eAboveLocal = bandMeanDb(fc + 450.0f, std::min(nyquist - 200.0f, fc + 2500.0f));
-        float eAboveWide = bandMeanDb(fc + 450.0f, std::min(nyquist - 200.0f, 21800.0f));
-        float drop = eBelow - eAboveLocal;
-        float wideDrop = eBelow - eAboveWide;
-        if (eBelow > -72.0f && drop >= 24.0f && wideDrop >= 24.0f && eAboveWide < -55.0f) {
-            if (drop > bestShelfDrop) {
-                bestShelfDrop = drop;
-                bestShelfFreq = fc;
-            }
-        }
-    }
-
-    // 2. Scan 500 Hz bands downward from Nyquist to determine active signal roll-off frequency
-    const float activeThresholdDb = std::max(-85.0f, midEnergyDb - 36.0f);
+    // Scan downward to determine active upper frequency extent.
+    const float activeThresholdDb = std::max(-90.0f, midEnergyDb - 40.0f);
     float detectedRollOff = 0.0f;
     int consecutiveActive = 0;
     for (float f = nyquist - 500.0f; f >= 1000.0f; f -= 250.0f) {
@@ -335,24 +347,143 @@ SpectralAnalysisOutput analyzePowerSpectrum(
         detectedRollOff = nyquist;
     }
 
-    if (bestShelfFreq > 0.0f && bestShelfFreq < 20900.0f) {
+    // For 44.1 kHz / 48 kHz lossless: if energy extends cleanly past 20.5 kHz (> -90 dB), strictly LOSSLESS.
+    if (sampleRate < 88200 && out.above205PeakDb >= -90.0f) {
+        out.isLossyTranscodeSuspect = false;
+        out.rollOffHz = std::min(nyquist, std::max(detectedRollOff, 20500.0f));
+        return out;
+    }
+
+    // Detect brick-wall low-pass shelf cutoff strictly below 20.1 kHz (16 kHz / 19-20 kHz lossy MP3/AAC).
+    float bestShelfFreq = 0.0f;
+    float bestShelfDrop = 0.0f;
+    const float maxShelfSearch = std::min(nyquist - 450.0f, 20100.0f);
+    for (float fc = 14000.0f; fc <= maxShelfSearch; fc += 250.0f) {
+        float eBelow = bandMeanDb(fc - 2500.0f, fc - 350.0f);
+        float eAboveLocal = bandMeanDb(fc + 450.0f, std::min(nyquist - 200.0f, fc + 2500.0f));
+        float eAboveWide = bandMeanDb(fc + 450.0f, std::min(nyquist - 200.0f, 21800.0f));
+        float drop = eBelow - eAboveLocal;
+        float wideDrop = eBelow - eAboveWide;
+        if (eBelow > -72.0f && drop >= 26.0f && wideDrop >= 26.0f && eAboveWide < -82.0f) {
+            if (drop > bestShelfDrop) {
+                bestShelfDrop = drop;
+                bestShelfFreq = fc;
+            }
+        }
+    }
+
+    if (sampleRate >= 88200) {
+        out.rollOffHz = (bestShelfFreq > 0.0f && bestShelfFreq < 20100.0f)
+            ? bestShelfFreq
+            : std::min(detectedRollOff, nyquist);
+
+        const float cdBelowDb = bandMeanDb(15000.0f, 21500.0f);
+        const float shelfDropDb = cdBelowDb - out.ultrasonicNoiseFloorDb;
+        const bool sharpCdShelf =
+            (out.rollOffHz <= 24500.0f && cdBelowDb > -76.0f && shelfDropDb >= 30.0f);
+        const bool zeroUltrasonicTail =
+            (out.ultrasonicNoiseFloorDb < -105.0f && out.ultrasonicPeakDb < -98.0f);
+        out.hasSharpCdShelf = sharpCdShelf;
+
+        if (bestShelfFreq > 0.0f && bestShelfFreq < 20100.0f && zeroUltrasonicTail) {
+            out.isLossyTranscodeSuspect = true;
+            return out;
+        }
+        if (sharpCdShelf && zeroUltrasonicTail) {
+            out.isFakeHiResUpsample = true;
+            return out;
+        }
+        // Track highest ultrasonic tail extent (>= -105 dB) for verified 24-bit Hi-Res telemetry
+        if (!zeroUltrasonicTail) {
+            for (float uf = std::min(nyquist - 500.0f, 96000.0f); uf >= 24000.0f; uf -= 500.0f) {
+                if (bandMeanDb(uf - 1000.0f, uf) >= -105.0f) {
+                    out.rollOffHz = std::max(out.rollOffHz, std::min(nyquist, uf));
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    if (bestShelfFreq > 0.0f && bestShelfFreq <= 20100.0f) {
         out.isLossyTranscodeSuspect = true;
         out.rollOffHz = bestShelfFreq;
         return out;
     }
 
     out.rollOffHz = std::min(detectedRollOff, nyquist);
+    return out;
+}
 
-    if (sampleRate >= 88200) {
-        const bool ultrasonicEmpty = (out.ultrasonicNoiseFloorDb < -82.0f);
-        const bool sharpGap = ((audibleEnergyDb - out.ultrasonicNoiseFloorDb) > 35.0f &&
-                               out.rollOffHz <= 23500.0f);
-        if (ultrasonicEmpty || sharpGap) {
-            out.isFakeHiResUpsample = true;
-        }
+SpectralAnalysisOutput analyzeWindowsConsensus(
+    const std::vector<std::vector<float>>& windowPowers,
+    const std::vector<float>& combinedAvgPower,
+    int sampleRate) {
+    SpectralAnalysisOutput combined = analyzePowerSpectrum(combinedAvgPower, sampleRate);
+    if (windowPowers.empty() || sampleRate <= 0) {
+        return combined;
     }
 
-    return out;
+    int activeCount = 0;
+    int cdLossyHits = 0;
+    int hiResFakeHits = 0;
+    bool anyCleanAbove205 = false;
+    bool anyUltrasonicTail = false;
+    float peakRollOff = 0.0f;
+    float bestUltrasonicDb = -140.0f;
+
+    const float nyquist = static_cast<float>(sampleRate) * 0.5f;
+    for (const auto& wp : windowPowers) {
+        if (wp.size() < static_cast<size_t>(kAuditFftBins)) continue;
+        // Skip silent windows when judging active frequency response
+        double lowPowSum = 0.0;
+        const int bEnd = std::min(kAuditFftBins - 1, static_cast<int>(10000.0f * kAuditFftSize / sampleRate));
+        const int bStart = std::max(1, static_cast<int>(300.0f * kAuditFftSize / sampleRate));
+        if (bEnd > bStart) {
+            for (int b = bStart; b <= bEnd; ++b) lowPowSum += wp[static_cast<size_t>(b)];
+            double meanDb = 10.0 * std::log10(std::max(lowPowSum / static_cast<double>(bEnd - bStart + 1), 1e-15));
+            if (meanDb < -82.0) continue;
+        }
+
+        SpectralAnalysisOutput wOut = analyzePowerSpectrum(wp, sampleRate);
+        ++activeCount;
+        peakRollOff = std::max(peakRollOff, wOut.rollOffHz);
+        bestUltrasonicDb = std::max(bestUltrasonicDb, wOut.ultrasonicNoiseFloorDb);
+
+        if (wOut.above205PeakDb >= -90.0f) anyCleanAbove205 = true;
+        if (wOut.ultrasonicNoiseFloorDb >= -105.0f || wOut.ultrasonicPeakDb >= -98.0f) {
+            anyUltrasonicTail = true;
+        }
+        if (wOut.isLossyTranscodeSuspect) ++cdLossyHits;
+        if (wOut.isFakeHiResUpsample) ++hiResFakeHits;
+    }
+
+    if (activeCount == 0) {
+        return combined;
+    }
+
+    SpectralAnalysisOutput result = combined;
+    result.rollOffHz = std::min(nyquist, std::max(combined.rollOffHz, peakRollOff));
+    if (sampleRate >= 88200) {
+        result.ultrasonicNoiseFloorDb = std::max(combined.ultrasonicNoiseFloorDb, bestUltrasonicDb);
+        // Only flag UPSAMPLED when ALL active sampled windows show the 22.05/24 kHz shelf with zero ultrasonic tail.
+        if (anyUltrasonicTail) {
+            result.isFakeHiResUpsample = false;
+            result.isLossyTranscodeSuspect = false;
+        } else {
+            result.isFakeHiResUpsample = (hiResFakeHits == activeCount);
+            result.isLossyTranscodeSuspect = (cdLossyHits == activeCount);
+        }
+    } else {
+        if (anyCleanAbove205) {
+            result.isLossyTranscodeSuspect = false;
+            result.rollOffHz = std::min(nyquist, std::max(result.rollOffHz, 20500.0f));
+        } else {
+            result.isLossyTranscodeSuspect = (cdLossyHits == activeCount);
+        }
+        result.isFakeHiResUpsample = false;
+    }
+    return result;
 }
 
 struct AuditDecodeContext {
@@ -369,8 +500,10 @@ struct AuditDecodeContext {
     uint8_t streaminfoMd5[16]{};
     bool hasStreaminfo = false;
     bool streaminfoMd5AllZero = true;
+    bool sampledAuditMode = false;
     int32_t crcErrorCount = 0;
     std::string errorMessage;
+    std::vector<std::vector<float>> sampledWindowPowers;
 
     // 12 evenly spaced 4096-sample windows (Left and Right channels for cancellation-free FFT)
     std::array<uint64_t, kNumAuditWindows> winStarts{};
@@ -818,6 +951,7 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
             processAuditNormalizedSamples(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), info.channels);
         }
     } else if (container == AudioContainerType::ALAC || container == AudioContainerType::MP4_LOSSY) {
+        std::lock_guard<std::mutex> alacGuard(gAlacCodecMutex);
         AlacReader reader;
         if (!reader.open(fd)) {
             result.verdict = AuditVerdictNative::CRC_ERROR;
@@ -833,12 +967,83 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
         synth.total_samples = info.totalFrames;
         initContextStreamFormat(ctx.get(), synth);
         ctx->streaminfoMd5AllZero = true;
+        ctx->sampledAuditMode = true;
 
-        std::vector<float> floatBlock(4096u * static_cast<size_t>(info.channels));
-        while (true) {
-            const size_t got = reader.readFramesFloat(floatBlock.data(), 4096u);
-            if (got == 0) break;
-            processAuditNormalizedSamples(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), info.channels);
+        const int32_t ch = std::max(1, info.channels);
+        const int32_t sr = std::max(8000, info.sampleRate);
+        const int64_t durUs = reader.durationUs() > 0
+            ? reader.durationUs()
+            : (info.totalFrames > 0 ? static_cast<int64_t>((info.totalFrames * 1000000ULL) / static_cast<uint64_t>(sr)) : 0LL);
+
+        const std::vector<float> hann = makeHannWindow(kAuditFftSize);
+        std::vector<float> tempWin(kAuditFftSize, 0.0f);
+        std::vector<float> ch0Buf(kAuditFftSize, 0.0f);
+        std::vector<float> ch1Buf(kAuditFftSize, 0.0f);
+        std::vector<kiss_fft_cpx> fftOut(kAuditFftBins);
+        KissFftrPlan fftPlan(kAuditFftSize);
+        const float invNormSq = 1.0f / ((kAuditFftSize * 0.25f) * (kAuditFftSize * 0.25f));
+
+        std::vector<float> floatBlock(static_cast<size_t>(kAuditFftSize) * static_cast<size_t>(ch));
+
+        auto decodeAndSampleWindow = [&](int64_t maxFramesToRead) {
+            std::vector<float> winPow(kAuditFftBins, 0.0f);
+            int winAccum = 0;
+            int64_t readSoFar = 0;
+            while (readSoFar < maxFramesToRead) {
+                const size_t want = static_cast<size_t>(std::min<int64_t>(kAuditFftSize, maxFramesToRead - readSoFar));
+                const size_t got = reader.readFramesFloat(floatBlock.data(), want);
+                if (got == 0) break;
+                readSoFar += static_cast<int64_t>(got);
+                processAuditNormalizedSamples(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), ch);
+
+                if (got == static_cast<size_t>(kAuditFftSize)) {
+                    for (size_t s = 0; s < got; ++s) {
+                        ch0Buf[s] = floatBlock[s * static_cast<size_t>(ch)];
+                        ch1Buf[s] = (ch >= 2) ? floatBlock[s * static_cast<size_t>(ch) + 1u] : ch0Buf[s];
+                    }
+                    float pk = 0.0f;
+                    double sq = 0.0;
+                    simd::computePeakAndSumSq(ch0Buf.data(), kAuditFftSize, pk, sq);
+                    const double rmsDb = 10.0 * std::log10(std::max(sq / kAuditFftSize, 1e-15));
+                    if (rmsDb >= -78.0) {
+                        simd::applyWindow(ch0Buf.data(), hann.data(), tempWin.data(), kAuditFftSize);
+                        kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
+                        simd::accumulatePowerSpectrum(fftOut.data(), winPow.data(), kAuditFftBins);
+                        if (ch >= 2) {
+                            simd::applyWindow(ch1Buf.data(), hann.data(), tempWin.data(), kAuditFftSize);
+                            kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
+                            simd::accumulatePowerSpectrum(fftOut.data(), winPow.data(), kAuditFftBins);
+                            winAccum += 2;
+                        } else {
+                            winAccum += 1;
+                        }
+                    }
+                }
+            }
+            if (winAccum > 0) {
+                const float scale = invNormSq / static_cast<float>(winAccum);
+                for (int b = 0; b < kAuditFftBins; ++b) {
+                    winPow[static_cast<size_t>(b)] *= scale;
+                }
+                ctx->sampledWindowPowers.push_back(std::move(winPow));
+            }
+        };
+
+        // Sample 5 distinct 2-second active musical windows across 15%, 30%, 50%, 70%, 85% of durationUs
+        if (durUs >= 4000000LL) {
+            constexpr int kPcts[5] = {15, 30, 50, 70, 85};
+            const int64_t framesPerWindow = static_cast<int64_t>(sr) * 2LL;
+            const int64_t maxStartUs = std::max<int64_t>(0LL, durUs - 2000000LL);
+            for (int pct : kPcts) {
+                const int64_t targetUs = std::min<int64_t>((durUs * pct) / 100LL, maxStartUs);
+                if (reader.seekUs(targetUs)) {
+                    decodeAndSampleWindow(framesPerWindow);
+                }
+            }
+        } else {
+            // Short clip (< 4s): decode full clip linearly cleanly
+            const int64_t maxFrames = std::max<int64_t>(static_cast<int64_t>(info.totalFrames), static_cast<int64_t>(sr) * 4LL);
+            decodeAndSampleWindow(maxFrames);
         }
     } else {
         UniqueFlacDecoder decoder(FLAC__stream_decoder_new());
@@ -880,8 +1085,9 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
         return result;
     }
 
-    const uint64_t effectiveSamples =
-        (ctx->decodedSamples > 0) ? ctx->decodedSamples : ctx->totalSamplesHeader;
+    const uint64_t effectiveSamples = (ctx->sampledAuditMode && ctx->totalSamplesHeader > 0)
+        ? ctx->totalSamplesHeader
+        : ((ctx->decodedSamples > 0) ? ctx->decodedSamples : ctx->totalSamplesHeader);
 
     result.sampleRate = ctx->sampleRate;
     result.bitDepth = ctx->bitsPerSample;
@@ -980,67 +1186,91 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
         }
     }
 
-    // Batch 4096-pt Hann KissFFT across 12 evenly spaced windows (NEON accelerated)
+    // Batch 4096-pt Hann KissFFT across active sampled windows (NEON accelerated)
     {
-        const std::vector<float> hann = makeHannWindow(kAuditFftSize);
-        std::vector<float> avgPower(kAuditFftBins, 0.0f);
-        std::vector<float> tempWin(kAuditFftSize, 0.0f);
-        std::vector<kiss_fft_cpx> fftOut(kAuditFftBins);
-        KissFftrPlan fftPlan(kAuditFftSize);
+        SpectralAnalysisOutput spectral;
 
-        const float invNormSq = 1.0f / ((kAuditFftSize * 0.25f) * (kAuditFftSize * 0.25f));
-        int activeWindows = 0;
-        int totalValidWindows = 0;
-
-        for (int w = 0; w < kNumAuditWindows; ++w) {
-            if (ctx->winFilled[static_cast<size_t>(w)] == 0) continue;
-            ++totalValidWindows;
-
-            float ch0Peak = 0.0f;
-            double ch0Sq = 0.0;
-            simd::computePeakAndSumSq(
-                ctx->winCh0[static_cast<size_t>(w)].data(), kAuditFftSize, ch0Peak, ch0Sq);
-            double rmsDb = 10.0 * std::log10(std::max(ch0Sq / kAuditFftSize, 1e-15));
-            if (rmsDb < -80.0) continue;
-
-            // Accumulate Ch0
-            simd::applyWindow(
-                ctx->winCh0[static_cast<size_t>(w)].data(), hann.data(), tempWin.data(), kAuditFftSize);
-            kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
-            simd::accumulatePowerSpectrum(fftOut.data(), avgPower.data(), kAuditFftBins);
-
-            // Accumulate Ch1 (avoids anti-phase stereo cancellation)
-            if (ctx->channels >= 2) {
-                simd::applyWindow(
-                    ctx->winCh1[static_cast<size_t>(w)].data(), hann.data(), tempWin.data(), kAuditFftSize);
-                kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
-                simd::accumulatePowerSpectrum(fftOut.data(), avgPower.data(), kAuditFftBins);
-                activeWindows += 2;
-            } else {
-                activeWindows += 1;
+        if (!ctx->sampledWindowPowers.empty()) {
+            std::vector<float> avgPower(kAuditFftBins, 0.0f);
+            const float invWinCount = 1.0f / static_cast<float>(ctx->sampledWindowPowers.size());
+            for (const auto& wp : ctx->sampledWindowPowers) {
+                for (int b = 0; b < kAuditFftBins; ++b) {
+                    avgPower[static_cast<size_t>(b)] += wp[static_cast<size_t>(b)] * invWinCount;
+                }
             }
-        }
+            spectral = analyzeWindowsConsensus(ctx->sampledWindowPowers, avgPower, ctx->sampleRate);
+        } else {
+            const std::vector<float> hann = makeHannWindow(kAuditFftSize);
+            std::vector<float> avgPower(kAuditFftBins, 0.0f);
+            std::vector<float> tempWin(kAuditFftSize, 0.0f);
+            std::vector<kiss_fft_cpx> fftOut(kAuditFftBins);
+            KissFftrPlan fftPlan(kAuditFftSize);
 
-        // Fallback if track is quieter than -80 dBFS
-        if (activeWindows == 0 && totalValidWindows > 0) {
+            const float invNormSq = 1.0f / ((kAuditFftSize * 0.25f) * (kAuditFftSize * 0.25f));
+            int activeWindows = 0;
+            int totalValidWindows = 0;
+            std::vector<std::vector<float>> perWindowPowers;
+
             for (int w = 0; w < kNumAuditWindows; ++w) {
                 if (ctx->winFilled[static_cast<size_t>(w)] == 0) continue;
+                ++totalValidWindows;
+
+                float ch0Peak = 0.0f;
+                double ch0Sq = 0.0;
+                simd::computePeakAndSumSq(
+                    ctx->winCh0[static_cast<size_t>(w)].data(), kAuditFftSize, ch0Peak, ch0Sq);
+                double rmsDb = 10.0 * std::log10(std::max(ch0Sq / kAuditFftSize, 1e-15));
+                if (rmsDb < -80.0) continue;
+
+                std::vector<float> wp(kAuditFftBins, 0.0f);
+                // Accumulate Ch0
                 simd::applyWindow(
                     ctx->winCh0[static_cast<size_t>(w)].data(), hann.data(), tempWin.data(), kAuditFftSize);
                 kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
-                simd::accumulatePowerSpectrum(fftOut.data(), avgPower.data(), kAuditFftBins);
-                activeWindows += 1;
+                simd::accumulatePowerSpectrum(fftOut.data(), wp.data(), kAuditFftBins);
+
+                int chCount = 1;
+                // Accumulate Ch1 (avoids anti-phase stereo cancellation)
+                if (ctx->channels >= 2) {
+                    simd::applyWindow(
+                        ctx->winCh1[static_cast<size_t>(w)].data(), hann.data(), tempWin.data(), kAuditFftSize);
+                    kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
+                    simd::accumulatePowerSpectrum(fftOut.data(), wp.data(), kAuditFftBins);
+                    chCount = 2;
+                }
+                activeWindows += chCount;
+                const float wScale = invNormSq / static_cast<float>(chCount);
+                for (int b = 0; b < kAuditFftBins; ++b) {
+                    avgPower[static_cast<size_t>(b)] += wp[static_cast<size_t>(b)];
+                    wp[static_cast<size_t>(b)] *= wScale;
+                }
+                perWindowPowers.push_back(std::move(wp));
             }
+
+            // Fallback if track is quieter than -80 dBFS
+            if (activeWindows == 0 && totalValidWindows > 0) {
+                for (int w = 0; w < kNumAuditWindows; ++w) {
+                    if (ctx->winFilled[static_cast<size_t>(w)] == 0) continue;
+                    simd::applyWindow(
+                        ctx->winCh0[static_cast<size_t>(w)].data(), hann.data(), tempWin.data(), kAuditFftSize);
+                    kiss_fftr(fftPlan.cfg, tempWin.data(), fftOut.data());
+                    simd::accumulatePowerSpectrum(fftOut.data(), avgPower.data(), kAuditFftBins);
+                    activeWindows += 1;
+                }
+            }
+
+            if (activeWindows > 0) {
+                const float scale = invNormSq / static_cast<float>(activeWindows);
+                for (int b = 0; b < kAuditFftBins; ++b) {
+                    avgPower[static_cast<size_t>(b)] *= scale;
+                }
+            }
+
+            spectral = perWindowPowers.empty()
+                ? analyzePowerSpectrum(avgPower, ctx->sampleRate)
+                : analyzeWindowsConsensus(perWindowPowers, avgPower, ctx->sampleRate);
         }
 
-        if (activeWindows > 0) {
-            const float scale = invNormSq / static_cast<float>(activeWindows);
-            for (int b = 0; b < kAuditFftBins; ++b) {
-                avgPower[static_cast<size_t>(b)] *= scale;
-            }
-        }
-
-        SpectralAnalysisOutput spectral = analyzePowerSpectrum(avgPower, ctx->sampleRate);
         result.rollOffHz = spectral.rollOffHz;
         result.ultrasonicNoiseFloorDb = spectral.ultrasonicNoiseFloorDb;
         result.highFreqSlopeDbPerOct = spectral.highFreqSlopeDbPerOct;
@@ -1233,6 +1463,7 @@ SpectrogramResultNative FlacAuditorEngine::generateSpectrogramFdImpl(
             pushSpecNormalizedFrames(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), info.channels);
         }
     } else if (specContainer == AudioContainerType::ALAC || specContainer == AudioContainerType::MP4_LOSSY) {
+        std::lock_guard<std::mutex> alacGuard(gAlacCodecMutex);
         AlacReader reader;
         if (!reader.open(fd)) {
             delete[] outMatrix;

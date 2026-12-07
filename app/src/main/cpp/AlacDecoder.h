@@ -31,8 +31,11 @@ public:
     bool isOpen() const noexcept { return opened_; }
     const PcmStreamInfo& info() const noexcept { return info_; }
     const std::string& codecName() const noexcept { return codecName_; }
+    int64_t durationUs() const noexcept { return durationUs_; }
+    int32_t outputPcmEncoding() const noexcept { return pcmEncoding_; }
 
     bool seekFrame(uint64_t frameIndex) noexcept;
+    bool seekUs(int64_t targetUs) noexcept;
     uint64_t currentFrame() const noexcept { return currentFrame_; }
 
     /**
@@ -49,7 +52,8 @@ public:
     size_t readFramesFloat(float* outInterleaved, size_t maxFrames);
 
 private:
-    bool pumpCodecOnce();
+    bool pumpCodecOnce(bool& outHadActivity);
+    void refreshOutputFormatLocked() noexcept;
     void appendDecodedOutput(const uint8_t* data, size_t bytes);
 
     int fd_ = -1;
@@ -60,8 +64,11 @@ private:
     AMediaExtractor* extractor_ = nullptr;
     AMediaCodec* codec_ = nullptr;
     int32_t pcmEncoding_ = 2; // 2=I16, 3=U8, 4=FLOAT, 21=I24_PACKED, 22=I32
+    int32_t decodedChannels_ = 2;
+    int64_t durationUs_ = 0;
     bool inputEos_ = false;
     bool outputEos_ = false;
+    bool outputFormatVerified_ = false;
     uint64_t skipFramesAfterSeek_ = 0;
 
     uint64_t currentFrame_ = 0;

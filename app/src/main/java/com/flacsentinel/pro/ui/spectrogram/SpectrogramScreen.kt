@@ -1,5 +1,6 @@
 package com.flacsentinel.pro.ui.spectrogram
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -74,17 +76,23 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.ColormapType
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.ui.components.HairlineDivider
 import com.flacsentinel.pro.ui.components.LiquidGlassCard
 import com.flacsentinel.pro.ui.components.LiquidGlassPill
 import com.flacsentinel.pro.ui.components.TelemetryBadge
+import com.flacsentinel.pro.ui.components.formatAuditCodecDisplay
+import com.flacsentinel.pro.ui.components.formatDetectedCutoffSummary
 import com.flacsentinel.pro.ui.components.formatDurationMs
 import com.flacsentinel.pro.ui.components.formatFrequencyHz
 import com.flacsentinel.pro.ui.components.formatShortSpec
+import com.flacsentinel.pro.ui.components.formatSignedDb
 import com.flacsentinel.pro.ui.components.formatTimePreciseMs
+import com.flacsentinel.pro.ui.components.formatVerdictInspectorLabel
 import com.flacsentinel.pro.ui.theme.SentinelColors
 import com.flacsentinel.pro.ui.theme.SentinelTheme
 import com.flacsentinel.pro.ui.theme.accentColor
@@ -172,6 +180,10 @@ fun SpectrogramScreen(
             onSetCompareMode = viewModel::setCompareMode,
             onSetSingleSlot = viewModel::setActiveSingleSlot
         )
+
+        activeSingleSlot.track?.let { inspectedTrack ->
+            SpectrogramAuditTelemetryBar(track = inspectedTrack)
+        }
 
         // Crosshair Telemetry Strip
         CrosshairTelemetryStrip(
@@ -498,6 +510,76 @@ private fun SlotHeaderChip(
                     color = track.verdict.accentColor(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpectrogramAuditTelemetryBar(track: TrackUiModel) {
+    val verdict = track.verdict
+    val verdictColor = when (verdict) {
+        AuditVerdict.VERIFIED_LOSSLESS,
+        AuditVerdict.UNTAGGED -> Color(0xFF1ED760)
+        AuditVerdict.FAKE_HIRES_UPSAMPLE,
+        AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> Color(0xFFFFB454)
+        AuditVerdict.MD5_MISMATCH,
+        AuditVerdict.CRC_ERROR,
+        AuditVerdict.BROKEN_CUE -> Color(0xFFFF4D6D)
+        AuditVerdict.PENDING -> Color.White.copy(alpha = 0.65f)
+    }
+    val codecLabel = formatAuditCodecDisplay(track.codec, track.fileName, track.documentUri)
+    val cutoffSummary = formatDetectedCutoffSummary(track)
+    val verdictText = formatVerdictInspectorLabel(verdict)
+
+    LiquidGlassCard(
+        shape = RoundedCornerShape(12.dp),
+        borderColor = verdictColor.copy(alpha = 0.35f),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Codec: $codecLabel • ${formatShortSpec(track.bitDepth, track.sampleRate)}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = buildString {
+                        append("Detected Cutoff: $cutoffSummary")
+                        if (track.sampleRate >= 88_200) {
+                            append(" • >24k Floor: ${formatSignedDb(track.ultrasonicNoiseFloorDb)}")
+                        }
+                    },
+                    fontSize = 11.sp,
+                    color = Color.White.copy(alpha = 0.72f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = CircleShape,
+                color = verdictColor.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, verdictColor.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = verdictText,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = verdictColor,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                 )
             }
         }

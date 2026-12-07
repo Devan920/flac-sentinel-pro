@@ -83,6 +83,23 @@ interface LibraryDao {
     @Query("SELECT * FROM tracks")
     suspend fun getAllTracksSnapshot(): List<TrackEntity>
 
+    @Query(
+        """
+        SELECT * FROM tracks
+        WHERE is_cue_virtual_track = 0
+          AND (
+            LOWER(file_name) LIKE '%.m4a' OR
+            LOWER(file_name) LIKE '%.mp4' OR
+            UPPER(codec) = 'ALAC' OR
+            UPPER(codec) = 'AAC'
+          )
+        """
+    )
+    suspend fun getCachedM4aTracksSnapshot(): List<TrackEntity>
+
+    @Query("DELETE FROM tracks WHERE id IN (:ids)")
+    suspend fun deleteTracksByIds(ids: List<Long>)
+
     @Query("SELECT * FROM scan_roots ORDER BY last_scanned_ms DESC")
     fun observeScanRoots(): Flow<List<ScanRootEntity>>
 

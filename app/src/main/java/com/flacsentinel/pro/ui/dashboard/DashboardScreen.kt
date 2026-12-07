@@ -102,6 +102,7 @@ import com.flacsentinel.pro.ui.components.LiquidGlassPill
 import com.flacsentinel.pro.ui.components.StatusCounterTile
 import com.flacsentinel.pro.ui.components.TelemetryBadge
 import com.flacsentinel.pro.ui.components.TrackArtworkThumbnail
+import com.flacsentinel.pro.ui.components.TrackAuditDetailsDialog
 import com.flacsentinel.pro.ui.components.formatBytes
 import com.flacsentinel.pro.ui.components.formatDurationMs
 import com.flacsentinel.pro.ui.components.formatShortSpec
@@ -993,6 +994,7 @@ private fun TrackAuditCard(
     onFingerprintAndTag: () -> Unit
 ) {
     val verdictColor = track.verdict.accentColor()
+    var showAuditDialog by remember { mutableStateOf(false) }
 
     LiquidGlassCard(
         selected = isPlaying || isSelected,
@@ -1066,6 +1068,12 @@ private fun TrackAuditCard(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (track.codec.isNotBlank()) {
+                            TelemetryBadge(
+                                label = track.codec,
+                                accentColor = if (track.codec == "AAC") SentinelColors.WarningAmber else SentinelColors.VerifiedCyan
+                            )
+                        }
                         TelemetryBadge(
                             label = formatShortSpec(track.bitDepth, track.sampleRate),
                             accentColor = if (track.sampleRate > 48000 || track.bitDepth > 16) {
@@ -1074,6 +1082,12 @@ private fun TrackAuditCard(
                                 SentinelColors.TextSecondary
                             }
                         )
+                        if (track.rollOffHz > 0f) {
+                            TelemetryBadge(
+                                label = String.format(Locale.US, "%.1f kHz", track.rollOffHz / 1000f),
+                                accentColor = verdictColor
+                            )
+                        }
                         if (track.drScore > 0) {
                             TelemetryBadge(
                                 label = "DR${track.drScore}",
@@ -1154,8 +1168,23 @@ private fun TrackAuditCard(
                     selected = false,
                     onClick = onFingerprintAndTag
                 )
+                TrackQuickActionChip(
+                    label = "Telemetry",
+                    icon = null,
+                    accent = verdictColor,
+                    selected = false,
+                    onClick = { showAuditDialog = true }
+                )
             }
         }
+    }
+
+    if (showAuditDialog) {
+        TrackAuditDetailsDialog(
+            track = track,
+            onInspectSpectrogram = onInspectSpectrogram,
+            onDismiss = { showAuditDialog = false }
+        )
     }
 }
 

@@ -112,6 +112,7 @@ import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.ui.components.AddToPlaylistBottomSheet
 import com.flacsentinel.pro.ui.components.PlaylistMosaicArt
 import com.flacsentinel.pro.ui.components.PlaylistNameDialog
+import com.flacsentinel.pro.ui.components.TrackAuditDetailsDialog
 import com.flacsentinel.pro.ui.components.TrackOverflowDropdownMenu
 import com.flacsentinel.pro.ui.components.formatDurationMs
 import com.flacsentinel.pro.ui.components.formatShortSpec
@@ -1534,6 +1535,7 @@ fun MinimalTrackRow(
     val context = LocalContext.current
     val interactionSource = remember { MutableInteractionSource() }
     var menuExpanded by remember { mutableStateOf(false) }
+    var showAuditDetailsDialog by remember { mutableStateOf(false) }
 
     val codecLabel = track.codec.takeIf { it.isNotBlank() }
         ?: detectSourceCodecLabel(track.fileName, track.documentUri)
@@ -1683,11 +1685,20 @@ fun MinimalTrackRow(
                     onPlayNext = { onPlayNext?.invoke() ?: onClick() },
                     onAddToPlaylist = { onAddToPlaylist?.invoke() },
                     onInspectSpectrum = onInspectSpectrum,
+                    onShowAuditDetails = { showAuditDetailsDialog = true },
                     onEditTags = onEditTags,
                     onRemoveFromPlaylist = onRemoveFromPlaylist
                 )
             }
         }
+    }
+
+    if (showAuditDetailsDialog) {
+        TrackAuditDetailsDialog(
+            track = track,
+            onInspectSpectrogram = onInspectSpectrum,
+            onDismiss = { showAuditDetailsDialog = false }
+        )
     }
 }
 

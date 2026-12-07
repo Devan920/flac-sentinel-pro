@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <random>
 #include <string>
@@ -932,11 +933,104 @@ bool testWavAndAiffAuditSeekSpectrogramAndTags() {
     return true;
 }
 
+bool testSampleRateAwareRulesQuiet24BitAnd44kRollOff() {
+    // 1. 44.1 kHz genuine lossless track with gentle high-end mastering roll-off whose 20.5-21.8 kHz
+    //    content sits at -72 dB (well above -90 dB threshold) despite > 26 dB drop vs 18 kHz.
+    {
+        const int sr = 44100;
+        const size_t nFrames = static_cast<size_t>(sr * 2.5);
+        std::vector<float> buf(nFrames * 2u, 0.0f);
+        for (size_t i = 0; i < nFrames; ++i) {
+            double t = static_cast<double>(i) / sr;
+            double v = 0.0;
+            for (double f = 500.0; f <= 19200.0; f += 250.0) {
+                v += 0.015 * std::sin(2.0 * kPi * f * t + f * 0.001);
+            }
+            // Genuine acoustic air at 20.6 - 21.6 kHz around ~ -68 dB
+            for (double f = 20600.0; f <= 21600.0; f += 250.0) {
+                v += 0.00055 * std::sin(2.0 * kPi * f * t + f * 0.002);
+            }
+            buf[i * 2u] = static_cast<float>(v);
+            buf[i * 2u + 1u] = static_cast<float>(v);
+        }
+        UniqueFd fd = encodeWavFloat32("rolloff_441", buf, sr, 2);
+        ASSERT_TRUE(fd.valid(), "Failed encoding 44.1kHz natural rolloff WAV");
+        AuditResultNative res = FlacAuditorEngine::instance().auditFlacFd(fd.get(), false);
+        std::printf("  [44.1k Gentle Rolloff] rollOff=%.1f Hz, verdict=%d\n",
+                    res.rollOffHz, static_cast<int>(res.verdict));
+        ASSERT_TRUE(res.verdict == AuditVerdictNative::VERIFIED_LOSSLESS,
+                    "44.1kHz lossless with >-90dB energy past 20.5kHz must be VERIFIED_LOSSLESS");
+    }
+
+    // 2. 24-bit / 96 kHz Hi-Res master with realistic quiet ultrasonic harmonic tail (-95 dB, > -105 dB)
+    //    Previously falsely flagged UPSAMPLED under old -82 dB floor rule.
+    {
+        const int sr = 96000;
+        const size_t nFrames = static_cast<size_t>(sr * 2.5);
+        std::vector<int32_t> pcm(nFrames * 2u, 0);
+        const double full24 = 8388607.0;
+        for (size_t i = 0; i < nFrames; ++i) {
+            double t = static_cast<double>(i) / sr;
+            double v = 0.0;
+            for (double f = 400.0; f <= 21000.0; f += 250.0) {
+                v += 0.008 * std::sin(2.0 * kPi * f * t + f * 0.001);
+            }
+            // Quiet studio ultrasonic tail 24.5 - 38 kHz around ~ -90 to -96 dB
+            for (double f = 24500.0; f <= 38000.0; f += 500.0) {
+                v += 0.000045 * std::sin(2.0 * kPi * f * t + f * 0.003);
+            }
+            const int32_t s = static_cast<int32_t>(std::lround(std::clamp(v, -0.95, 0.95) * full24));
+            pcm[i * 2u] = s;
+            pcm[i * 2u + 1u] = s;
+        }
+        UniqueFd fd = encodeFlacToFd("hires_quiet_tail_96k", pcm, sr, 2, 24);
+        ASSERT_TRUE(fd.valid(), "Failed encoding 24/96 quiet-tail FLAC");
+        AuditResultNative res = FlacAuditorEngine::instance().auditFlacFd(fd.get(), false);
+        std::printf("  [96k Quiet Tail] rollOff=%.1f Hz, ultrasonicFloor=%.1f dB, verdict=%d\n",
+                    res.rollOffHz, res.ultrasonicNoiseFloorDb, static_cast<int>(res.verdict));
+        ASSERT_TRUE(res.ultrasonicNoiseFloorDb >= -105.0f, "Expected ultrasonic tail >= -105 dB");
+        ASSERT_TRUE(res.verdict == AuditVerdictNative::VERIFIED_LOSSLESS,
+                    "24-bit 96kHz master with ultrasonic tail >= -105dB must be VERIFIED_LOSSLESS");
+    }
+
+    std::printf("[PASS] testSampleRateAwareRulesQuiet24BitAnd44kRollOff\n");
+    return true;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::printf("=== FLAC Sentinel Pro C++17 NDK Forensic Unit Tests ===\n");
     FlacAuditorEngine::instance().init(4);
+
+    if (argc > 1) {
+        int fails = 0;
+        for (int i = 1; i < argc; ++i) {
+            int fd = ::open(argv[i], O_RDONLY);
+            if (fd < 0) {
+                std::printf("[FILE FAIL] Cannot open %s\n", argv[i]);
+                ++fails;
+                continue;
+            }
+            AuditResultNative res = FlacAuditorEngine::instance().auditFlacFd(fd, true);
+            std::printf("[AUDIT] file=%s codec=%s sr=%d bps=%d ch=%d durMs=%lld rollOff=%.1fHz ultFloor=%.1fdB slope=%.2f DR=%d LUFS=%.2f verdict=%d err='%s'\n",
+                        argv[i],
+                        res.codec.c_str(),
+                        res.sampleRate,
+                        res.bitDepth,
+                        res.channels,
+                        static_cast<long long>(res.durationMs),
+                        res.rollOffHz,
+                        res.ultrasonicNoiseFloorDb,
+                        res.highFreqSlopeDbPerOct,
+                        res.drScore,
+                        res.integratedLufs,
+                        static_cast<int>(res.verdict),
+                        res.errorMessage.c_str());
+        }
+        FlacAuditorEngine::instance().shutdown();
+        return fails == 0 ? 0 : 1;
+    }
 
     bool allOk = true;
     allOk &= testMd5Rfc1321();
@@ -949,6 +1043,7 @@ int main() {
     allOk &= testEmbeddedPictureExtraction();
     allOk &= testTrackSwitchFullTeardownFlushAndClockRelock();
     allOk &= testWavAndAiffAuditSeekSpectrogramAndTags();
+    allOk &= testSampleRateAwareRulesQuiet24BitAnd44kRollOff();
 
     FlacAuditorEngine::instance().shutdown();
     std::printf("=== Result: %s ===\n", allOk ? "ALL PASSED" : "FAILED");

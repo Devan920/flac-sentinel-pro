@@ -64,10 +64,10 @@ object SentinelColors {
 }
 
 fun AuditVerdict.accentColor(): Color = when (this) {
-    AuditVerdict.VERIFIED_LOSSLESS -> SentinelColors.VerifiedCyan
+    AuditVerdict.VERIFIED_LOSSLESS -> SentinelColors.BitPerfectEmerald
     AuditVerdict.LOSSY_TRANSCODE_SUSPECT,
-    AuditVerdict.UNTAGGED -> SentinelColors.WarningAmber
     AuditVerdict.FAKE_HIRES_UPSAMPLE,
+    AuditVerdict.UNTAGGED -> SentinelColors.WarningAmber
     AuditVerdict.MD5_MISMATCH,
     AuditVerdict.CRC_ERROR,
     AuditVerdict.BROKEN_CUE -> SentinelColors.AlertCrimson
@@ -76,9 +76,9 @@ fun AuditVerdict.accentColor(): Color = when (this) {
 
 fun AuditVerdict.shortLabel(): String = when (this) {
     AuditVerdict.PENDING -> "PENDING"
-    AuditVerdict.VERIFIED_LOSSLESS -> "VERIFIED"
-    AuditVerdict.LOSSY_TRANSCODE_SUSPECT -> "TRANSCODE"
-    AuditVerdict.FAKE_HIRES_UPSAMPLE -> "FAKE HI-RES"
+    AuditVerdict.VERIFIED_LOSSLESS -> "VERIFIED LOSSLESS"
+    AuditVerdict.LOSSY_TRANSCODE_SUSPECT,
+    AuditVerdict.FAKE_HIRES_UPSAMPLE -> "UPSAMPLED"
     AuditVerdict.MD5_MISMATCH -> "MD5 MISMATCH"
     AuditVerdict.CRC_ERROR -> "CRC ERROR"
     AuditVerdict.BROKEN_CUE -> "BROKEN CUE"

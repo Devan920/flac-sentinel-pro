@@ -60,6 +60,7 @@ import com.flacsentinel.pro.core.model.RepeatMode
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.data.repository.SafLibraryRepository
 import com.flacsentinel.pro.ui.components.AddToPlaylistBottomSheet
+import com.flacsentinel.pro.ui.components.TrackAuditDetailsDialog
 import com.flacsentinel.pro.ui.components.formatDurationMs
 import com.flacsentinel.pro.ui.components.springPressScale
 import kotlinx.coroutines.flow.StateFlow
@@ -98,6 +99,7 @@ fun NowPlayingScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showAddToPlaylistSheet by remember { mutableStateOf(false) }
+    var showAuditDetailsDialog by remember { mutableStateOf(false) }
     var dismissOffsetY by remember { mutableFloatStateOf(0f) }
 
     val bitDepth = track?.bitDepth?.takeIf { it > 0 } ?: playbackState.bitDepth.takeIf { it > 0 } ?: 24
@@ -272,6 +274,20 @@ fun NowPlayingScreen(
                             onClick = {
                                 showMoreMenu = false
                                 showAddToPlaylistSheet = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Audit Telemetry", color = Color.White) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Verified,
+                                    contentDescription = null,
+                                    tint = PlayerEmerald
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                showAuditDetailsDialog = true
                             }
                         )
                     }
@@ -687,6 +703,14 @@ fun NowPlayingScreen(
             onSelectPlaylist = { pl -> viewModel.addTrackToPlaylist(pl.id, track.id) },
             onCreateAndAdd = { name -> viewModel.createPlaylistWithTrack(name, track.id) },
             onDismiss = { showAddToPlaylistSheet = false }
+        )
+    }
+
+    if (showAuditDetailsDialog && track != null) {
+        TrackAuditDetailsDialog(
+            track = track,
+            onInspectSpectrogram = { onOpenSpectrogram(track) },
+            onDismiss = { showAuditDetailsDialog = false }
         )
     }
 }

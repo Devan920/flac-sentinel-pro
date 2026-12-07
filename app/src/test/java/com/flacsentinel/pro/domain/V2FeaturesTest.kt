@@ -4,6 +4,9 @@ import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.service.SentinelPlaybackCoordinator
 import com.flacsentinel.pro.service.SentinelPlaybackCoordinator.Companion.MediaHookClickAction
+import com.flacsentinel.pro.ui.components.formatAuditCodecDisplay
+import com.flacsentinel.pro.ui.components.formatDetectedCutoffSummary
+import com.flacsentinel.pro.ui.components.formatVerdictInspectorLabel
 import com.flacsentinel.pro.ui.player.detectSourceCodecLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,7 +28,9 @@ class V2FeaturesTest {
         year: String = "2024",
         codec: String = "FLAC",
         sampleRate: Int = 96_000,
-        bitDepth: Int = 24
+        bitDepth: Int = 24,
+        rollOffHz: Float = 44_000f,
+        verdict: AuditVerdict = AuditVerdict.VERIFIED_LOSSLESS
     ): TrackUiModel = TrackUiModel(
         id = id,
         documentUri = "content://test/$id/$fileName",
@@ -59,12 +64,12 @@ class V2FeaturesTest {
         computedMd5 = "",
         md5Match = true,
         crcErrorCount = 0,
-        rollOffHz = 44_000f,
+        rollOffHz = rollOffHz,
         ultrasonicNoiseFloorDb = -105f,
         integratedLufs = -14f,
         truePeakDbtp = -0.5f,
         drScore = 12,
-        verdict = AuditVerdict.VERIFIED_LOSSLESS,
+        verdict = verdict,
         chromaprint = "",
         musicBrainzReleaseId = "",
         acoustId = "",
@@ -179,6 +184,53 @@ class V2FeaturesTest {
     @Test
     fun `OTA updater detects v2_0_0 as upgrade over v1_0_0`() {
         assertTrue(GitHubOtaParser.isNewerVersion("v2.0.0", "1.0.0"))
-        assertFalse(GitHubOtaParser.isNewerVersion("v2.0.0", "2.0.0"))
+        assertTrue(GitHubOtaParser.isNewerVersion("v2.0.1", "2.0.0"))
+        assertFalse(GitHubOtaParser.isNewerVersion("v2.0.1", "2.0.1"))
+    }
+
+    @Test
+    fun `inspector audit telemetry formats ALAC codec, cutoff summary, and verdict consistently`() {
+        assertEquals("ALAC (Apple Lossless)", formatAuditCodecDisplay("ALAC", "song.m4a"))
+        assertEquals("AAC (Lossy M4A)", formatAuditCodecDisplay("AAC", "song.m4a"))
+        assertEquals("FLAC (Free Lossless)", formatAuditCodecDisplay("FLAC", "song.flac"))
+
+        val cdAlac = testTrack(
+            id = 50L,
+            title = "CD ALAC",
+            fileName = "cd.m4a",
+            codec = "ALAC",
+            sampleRate = 44_100,
+            bitDepth = 16,
+            rollOffHz = 22_000f,
+            verdict = AuditVerdict.VERIFIED_LOSSLESS
+        )
+        assertEquals("22.0 kHz (True CD Lossless)", formatDetectedCutoffSummary(cdAlac))
+        assertEquals("VERIFIED LOSSLESS", formatVerdictInspectorLabel(cdAlac.verdict))
+
+        val hiresAlac = testTrack(
+            id = 51L,
+            title = "Hi-Res ALAC",
+            fileName = "hires.m4a",
+            codec = "ALAC",
+            sampleRate = 96_000,
+            bitDepth = 24,
+            rollOffHz = 44_800f,
+            verdict = AuditVerdict.VERIFIED_LOSSLESS
+        )
+        assertEquals("44.8 kHz (True Hi-Res)", formatDetectedCutoffSummary(hiresAlac))
+        assertEquals("VERIFIED LOSSLESS", formatVerdictInspectorLabel(hiresAlac.verdict))
+
+        val upsampledAlac = testTrack(
+            id = 52L,
+            title = "Upsampled ALAC",
+            fileName = "fake.m4a",
+            codec = "ALAC",
+            sampleRate = 96_000,
+            bitDepth = 24,
+            rollOffHz = 22_000f,
+            verdict = AuditVerdict.FAKE_HIRES_UPSAMPLE
+        )
+        assertEquals("22.0 kHz (CD Shelf in Hi-Res)", formatDetectedCutoffSummary(upsampledAlac))
+        assertEquals("UPSAMPLED", formatVerdictInspectorLabel(upsampledAlac.verdict))
     }
 }
