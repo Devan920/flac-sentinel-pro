@@ -70,11 +70,27 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
+        val coordinator = (applicationContext as? SentinelContainer)?.playbackCoordinator
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 val deltaDb = if (code == KeyEvent.KEYCODE_VOLUME_UP) 2.0f else -2.0f
-                val coordinator = (applicationContext as? SentinelContainer)?.playbackCoordinator
                 if (coordinator != null && coordinator.adjustUsbVolumeStep(deltaDb)) {
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                return true
+            }
+        }
+        if (code == KeyEvent.KEYCODE_HEADSETHOOK ||
+            code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            code == KeyEvent.KEYCODE_MEDIA_NEXT ||
+            code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+            code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+            code == KeyEvent.KEYCODE_MEDIA_STOP
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (coordinator?.handleMediaButtonKeyEvent(code, event.repeatCount) == true) {
                     return true
                 }
             } else if (event.action == KeyEvent.ACTION_UP) {

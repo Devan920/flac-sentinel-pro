@@ -114,6 +114,65 @@ AudioContainerType detectAudioContainerFd(int fd) noexcept {
             return AudioContainerType::FLAC;
         }
     }
+    if (r >= 8 && fourccEq(hdr + 4, "ftyp")) {
+        const uint64_t fileSize = determineFdFileSize(fd);
+        auto scanBoxes = [&](auto& self, uint64_t startOff, uint64_t endOff, int depth) noexcept -> AudioContainerType {
+            if (depth > 8 || endOff > fileSize) return AudioContainerType::UNKNOWN;
+            uint64_t off = startOff;
+            while (off + 8ULL <= endOff) {
+                uint8_t boxHdr[16]{};
+                if (safePread(fd, boxHdr, 8, static_cast<off_t>(off)) != 8) break;
+                uint64_t boxSize = static_cast<uint64_t>(readU32BE(boxHdr));
+                uint64_t headerLen = 8ULL;
+                if (boxSize == 1ULL) {
+                    if (off + 16ULL > endOff) break;
+                    if (safePread(fd, boxHdr + 8, 8, static_cast<off_t>(off + 8ULL)) != 8) break;
+                    boxSize = (static_cast<uint64_t>(readU32BE(boxHdr + 8)) << 32) |
+                              static_cast<uint64_t>(readU32BE(boxHdr + 12));
+                    headerLen = 16ULL;
+                } else if (boxSize == 0ULL) {
+                    boxSize = endOff - off;
+                }
+                if (boxSize < headerLen || off + boxSize > endOff) break;
+                const uint8_t* cc = boxHdr + 4;
+                if (fourccEq(cc, "moov") || fourccEq(cc, "trak") ||
+                    fourccEq(cc, "mdia") || fourccEq(cc, "minf") || fourccEq(cc, "stbl")) {
+                    const AudioContainerType inner = self(self, off + headerLen, off + boxSize, depth + 1);
+                    if (inner == AudioContainerType::ALAC) return inner;
+                    if (inner == AudioContainerType::MP4_LOSSY) {
+                        // Keep scanning in case another track in moov is ALAC, otherwise remember AAC/MP4
+                        return AudioContainerType::MP4_LOSSY;
+                    }
+                } else if (fourccEq(cc, "stsd") && boxSize >= headerLen + 16ULL) {
+                    uint8_t stsdMeta[8]{};
+                    if (safePread(fd, stsdMeta, 8, static_cast<off_t>(off + headerLen)) == 8) {
+                        const uint32_t entryCount = std::min<uint32_t>(readU32BE(stsdMeta + 4), 16u);
+                        uint64_t entryOff = off + headerLen + 8ULL;
+                        AudioContainerType found = AudioContainerType::UNKNOWN;
+                        for (uint32_t e = 0; e < entryCount && entryOff + 8ULL <= off + boxSize; ++e) {
+                            uint8_t entryHdr[8]{};
+                            if (safePread(fd, entryHdr, 8, static_cast<off_t>(entryOff)) != 8) break;
+                            const uint64_t eSize = readU32BE(entryHdr);
+                            if (fourccEq(entryHdr + 4, "alac")) {
+                                return AudioContainerType::ALAC;
+                            }
+                            if (fourccEq(entryHdr + 4, "mp4a")) {
+                                found = AudioContainerType::MP4_LOSSY;
+                            }
+                            if (eSize < 8ULL) break;
+                            entryOff += eSize;
+                        }
+                        if (found != AudioContainerType::UNKNOWN) return found;
+                    }
+                }
+                off += boxSize;
+            }
+            return AudioContainerType::UNKNOWN;
+        };
+
+        const AudioContainerType probed = scanBoxes(scanBoxes, 0ULL, fileSize, 0);
+        return (probed != AudioContainerType::UNKNOWN) ? probed : AudioContainerType::MP4_LOSSY;
+    }
     return AudioContainerType::UNKNOWN;
 }
 

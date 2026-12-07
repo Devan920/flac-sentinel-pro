@@ -11,7 +11,9 @@ enum class AudioContainerType : int32_t {
     UNKNOWN = 0,
     FLAC = 1,
     WAV = 2,
-    AIFF = 3
+    AIFF = 3,
+    ALAC = 4,
+    MP4_LOSSY = 5
 };
 
 struct PcmStreamInfo {

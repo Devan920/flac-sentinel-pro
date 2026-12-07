@@ -47,6 +47,8 @@ struct PlaybackTelemetryNative {
     float truePeakRightDbtp = -96.0f;
     float hardwareVolumeDb = 0.0f;
     float lufsNormalizeGainDb = 0.0f;
+    int64_t gaplessTransitionSeq = 0;
+    int64_t naturalEofSeq = 0;
 };
 
 /**

@@ -19,6 +19,7 @@
 #include <FLAC/stream_decoder.h>
 #include <oboe/Oboe.h>
 
+#include "AlacDecoder.h"
 #include "CommonUtils.h"
 #include "SimdOps.h"
 #include "WavDecoder.h"
@@ -267,6 +268,9 @@ struct TrackSlotState {
     BufferedFdStream fdStream;
     bool isRawPcmFile = false;
     WavAiffReader pcmReader;
+    bool isAlacFile = false;
+    AlacReader alacReader;
+    bool eofNotified = false;
     int64_t decoderSampleCursor = 0;
     int64_t decoderPushedSinceOrigin = 0;
     std::vector<int32_t> decodeInterleaved;
@@ -471,6 +475,7 @@ struct BitPerfectPlayerEngine::Impl final
             slot.playedSamples.store(0);
             slot.pendingSeekSample.store(-1);
             slot.decoderEof.store(false);
+            slot.eofNotified = false;
             slot.gaplessPending.store(false);
             slot.fadeInFramesLeft.store(64, std::memory_order_relaxed);
             slot.loaded.store(true);
@@ -582,6 +587,7 @@ struct BitPerfectPlayerEngine::Impl final
             slot.playedSamples.store(0);
             slot.pendingSeekSample.store(-1);
             slot.decoderEof.store(false);
+            slot.eofNotified = false;
             slot.gaplessPending.store(false);
             slot.headerReady.store(false);
             slot.loaded.store(true);
@@ -668,6 +674,8 @@ struct BitPerfectPlayerEngine::Impl final
         out.truePeakRightDbtp = truePeakRightDbtp_.load(std::memory_order_relaxed);
         out.hardwareVolumeDb = hardwareVolumeDb_.load(std::memory_order_relaxed);
         out.lufsNormalizeGainDb = gainDb;
+        out.gaplessTransitionSeq = gaplessTransitionSeq_.load(std::memory_order_acquire);
+        out.naturalEofSeq = naturalEofSeq_.load(std::memory_order_acquire);
 
         if (outFftBins512 && liveFftPlan_) {
             if (out.isPlaying == 0) {
@@ -866,6 +874,7 @@ private:
                 slot.md5Present.store(slot.gaplessNextMd5Present, std::memory_order_relaxed);
                 slot.playedSamples.store(overshoot, std::memory_order_relaxed);
                 slot.gaplessPending.store(false, std::memory_order_release);
+                gaplessTransitionSeq_.fetch_add(1, std::memory_order_release);
             }
         }
 
@@ -1440,12 +1449,18 @@ private:
 
     bool initSlotFdDecoderLocked(TrackSlotState& slot) {
         const AudioContainerType kind = detectAudioContainerFd(slot.fd.get());
-        if (kind == AudioContainerType::WAV || kind == AudioContainerType::AIFF) {
-            if (!slot.pcmReader.open(slot.fd.get())) {
+        if (kind == AudioContainerType::WAV ||
+            kind == AudioContainerType::AIFF ||
+            kind == AudioContainerType::ALAC ||
+            kind == AudioContainerType::MP4_LOSSY) {
+            const bool useAlac = (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY);
+            const bool opened = useAlac ? slot.alacReader.open(slot.fd.get()) : slot.pcmReader.open(slot.fd.get());
+            if (!opened) {
                 return false;
             }
-            const PcmStreamInfo& info = slot.pcmReader.info();
-            slot.isRawPcmFile = true;
+            const PcmStreamInfo& info = useAlac ? slot.alacReader.info() : slot.pcmReader.info();
+            slot.isRawPcmFile = !useAlac;
+            slot.isAlacFile = useAlac;
             slot.sampleRate.store(info.sampleRate);
             slot.channels.store(info.channels);
             slot.bitDepth.store(info.isFloat ? 32 : info.bitsPerSample);
@@ -1454,31 +1469,37 @@ private:
             slot.md5Present.store(false);
 
             int64_t endS = slot.endSample;
-            if (endS <= 0 || endS > static_cast<int64_t>(info.totalFrames)) {
+            if (endS <= 0 || (info.totalFrames > 0 && endS > static_cast<int64_t>(info.totalFrames))) {
                 endS = static_cast<int64_t>(info.totalFrames);
             }
             slot.endSample = endS;
             const int64_t eff = (endS > slot.startSample) ? (endS - slot.startSample) : 0;
             slot.effectiveTotalSamples.store(eff);
 
-            if (eff > 0 && info.sampleRate > 0) {
+            if (eff > 0 && info.sampleRate > 0 && info.fileSize > 0) {
                 const int64_t durMs = (eff * 1000LL) / static_cast<int64_t>(info.sampleRate);
-                if (durMs > 0 && info.fileSize > 0) {
+                if (durMs > 0) {
                     slot.bitrateKbps.store(
                         static_cast<int32_t>((info.fileSize * 8ULL) / static_cast<uint64_t>(durMs)));
                 }
             }
 
             if (slot.startSample > 0) {
-                slot.pcmReader.seekFrame(static_cast<uint64_t>(slot.startSample));
+                if (useAlac) {
+                    slot.alacReader.seekFrame(static_cast<uint64_t>(slot.startSample));
+                } else {
+                    slot.pcmReader.seekFrame(static_cast<uint64_t>(slot.startSample));
+                }
             }
-            slot.decoderSampleCursor = static_cast<int64_t>(slot.pcmReader.currentFrame());
+            slot.decoderSampleCursor = static_cast<int64_t>(
+                useAlac ? slot.alacReader.currentFrame() : slot.pcmReader.currentFrame());
             slot.decoderPushedSinceOrigin = 0;
             slot.headerReady.store(true);
             return true;
         }
 
         slot.isRawPcmFile = false;
+        slot.isAlacFile = false;
         slot.fdStream.attach(slot.fd.get());
         slot.decoder = FLAC__stream_decoder_new();
         if (!slot.decoder) return false;
@@ -1520,26 +1541,32 @@ private:
     }
 
     bool processOneDecodeUnit(TrackSlotState& slot) {
-        if (slot.isRawPcmFile) {
-            if (!slot.pcmReader.isOpen()) {
+        if (slot.isRawPcmFile || slot.isAlacFile) {
+            const bool isAlac = slot.isAlacFile;
+            const bool isOpen = isAlac ? slot.alacReader.isOpen() : slot.pcmReader.isOpen();
+            if (!isOpen) {
                 slot.decoderEof.store(true);
                 return false;
             }
-            const PcmStreamInfo& info = slot.pcmReader.info();
+            const PcmStreamInfo& info = isAlac ? slot.alacReader.info() : slot.pcmReader.info();
+            const int64_t streamFrames = static_cast<int64_t>(info.totalFrames);
             const int64_t sliceMax = (slot.endSample > 0)
-                ? std::min<int64_t>(slot.endSample, static_cast<int64_t>(info.totalFrames))
-                : static_cast<int64_t>(info.totalFrames);
+                ? (streamFrames > 0 ? std::min<int64_t>(slot.endSample, streamFrames) : slot.endSample)
+                : (streamFrames > 0 ? streamFrames : INT64_MAX);
             if (slot.decoderSampleCursor >= sliceMax) {
                 slot.decoderEof.store(true);
                 return false;
             }
 
-            const size_t maxFrames = static_cast<size_t>(
-                std::min<int64_t>(kMaxRenderFrames, sliceMax - slot.decoderSampleCursor));
+            const size_t maxFrames = (sliceMax == INT64_MAX)
+                ? static_cast<size_t>(kMaxRenderFrames)
+                : static_cast<size_t>(std::min<int64_t>(kMaxRenderFrames, sliceMax - slot.decoderSampleCursor));
             const int srcCh = std::max(1, info.channels);
             slot.pcmRawScratch.resize(maxFrames * static_cast<size_t>(srcCh));
 
-            const size_t gotFrames = slot.pcmReader.readFramesInt32(slot.pcmRawScratch.data(), maxFrames);
+            const size_t gotFrames = isAlac
+                ? slot.alacReader.readFramesInt32(slot.pcmRawScratch.data(), maxFrames)
+                : slot.pcmReader.readFramesInt32(slot.pcmRawScratch.data(), maxFrames);
             if (gotFrames == 0) {
                 slot.decoderEof.store(true);
                 return false;
@@ -1580,7 +1607,7 @@ private:
 
             slot.decoderSampleCursor += static_cast<int64_t>(gotFrames);
             slot.decoderPushedSinceOrigin += static_cast<int64_t>(gotFrames);
-            if (slot.decoderSampleCursor >= sliceMax) {
+            if (sliceMax != INT64_MAX && slot.decoderSampleCursor >= sliceMax) {
                 slot.decoderEof.store(true);
             }
             return true;
@@ -1627,6 +1654,8 @@ private:
     void destroyDecoderLocked(TrackSlotState& slot) {
         slot.pcmReader.close();
         slot.isRawPcmFile = false;
+        slot.alacReader.close();
+        slot.isAlacFile = false;
         if (slot.decoder) {
             FLAC__stream_decoder_finish(slot.decoder);
             FLAC__stream_decoder_delete(slot.decoder);
@@ -1646,10 +1675,16 @@ private:
         bool& outMd5Present) {
         if (fd < 0) return false;
         const AudioContainerType kind = detectAudioContainerFd(fd);
-        if (kind == AudioContainerType::WAV || kind == AudioContainerType::AIFF) {
-            WavAiffReader reader;
-            if (!reader.open(fd)) return false;
-            const PcmStreamInfo& info = reader.info();
+        if (kind == AudioContainerType::WAV ||
+            kind == AudioContainerType::AIFF ||
+            kind == AudioContainerType::ALAC ||
+            kind == AudioContainerType::MP4_LOSSY) {
+            WavAiffReader wavReader;
+            AlacReader alacReader;
+            const bool useAlac = (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY);
+            const bool opened = useAlac ? alacReader.open(fd) : wavReader.open(fd);
+            if (!opened) return false;
+            const PcmStreamInfo& info = useAlac ? alacReader.info() : wavReader.info();
             outRate = info.sampleRate;
             outBits = info.isFloat ? 32 : info.bitsPerSample;
             outChannels = info.channels;
@@ -1750,7 +1785,7 @@ private:
                 std::lock_guard<std::mutex> lock(controlMutex_);
                 for (int i = 0; i < 2; ++i) {
                     TrackSlotState& slot = slots_[i];
-                    if (!slot.loaded.load() || (!slot.decoder && !slot.isRawPcmFile)) continue;
+                    if (!slot.loaded.load() || (!slot.decoder && !slot.isRawPcmFile && !slot.isAlacFile)) continue;
 
                     // Atomic Seek: Pause -> Wait Consumer Exit -> Flush -> Align -> Pre-fill >= 16,384 -> Resume
                     int64_t reqSeek = slot.pendingSeekSample.exchange(-1, std::memory_order_acq_rel);
@@ -1769,8 +1804,11 @@ private:
                         slot.decoderSampleCursor = absTarget;
                         slot.decoderPushedSinceOrigin = reqSeek;
                         slot.decoderEof.store(false, std::memory_order_relaxed);
+                        slot.eofNotified = false;
 
-                        if (slot.isRawPcmFile) {
+                        if (slot.isAlacFile) {
+                            slot.alacReader.seekFrame(static_cast<uint64_t>(std::max<int64_t>(0, absTarget)));
+                        } else if (slot.isRawPcmFile) {
                             slot.pcmReader.seekFrame(static_cast<uint64_t>(std::max<int64_t>(0, absTarget)));
                         } else {
                             const FLAC__StreamDecoderState preState =
@@ -1897,6 +1935,7 @@ private:
                                 slot.gainDb.store(nextTrack_.gainDb);
                                 slot.playedSamples.store(0);
                                 slot.decoderEof.store(false);
+                                slot.eofNotified = false;
                                 slot.headerReady.store(false);
                                 nextTrack_.queued = false;
                                 initSlotFdDecoderLocked(slot);
@@ -1915,6 +1954,7 @@ private:
                                     }
                                 }
                                 slot.fadeInFramesLeft.store(64, std::memory_order_release);
+                                gaplessTransitionSeq_.fetch_add(1, std::memory_order_release);
                                 needOutputReconfig = true;
                             }
                             didWork = true;
@@ -1922,6 +1962,22 @@ private:
                             nextTrack_.fd.reset();
                             nextTrack_.queued = false;
                         }
+                    }
+
+                    // Deterministic Natural End-of-Stream notification once ring drains cleanly
+                    if (slot.loaded.load() &&
+                        (activeSlotIsB_.load() ? 1 : 0) == i &&
+                        slot.decoderEof.load() &&
+                        !slot.eofNotified &&
+                        !slot.seeking.load() &&
+                        !slot.gaplessPending.load() &&
+                        !nextTrack_.queued &&
+                        slot.ring.availableToRead() == 0 &&
+                        isPlaying_.load(std::memory_order_acquire)) {
+                        slot.eofNotified = true;
+                        isPlaying_.store(false, std::memory_order_release);
+                        naturalEofSeq_.fetch_add(1, std::memory_order_release);
+                        didWork = true;
                     }
                 }
             }
@@ -1965,6 +2021,7 @@ private:
             slot.abortDecode.store(false);
             slot.pendingSeekSample.store(-1);
             slot.decoderEof.store(false);
+            slot.eofNotified = false;
             slot.gaplessPending.store(false);
             slot.playedSamples.store(0);
             slot.effectiveTotalSamples.store(0);
@@ -2025,6 +2082,7 @@ private:
             slot.pendingSeekSample.store(clamped, std::memory_order_release);
             slot.playedSamples.store(clamped, std::memory_order_relaxed);
             slot.decoderEof.store(false, std::memory_order_relaxed);
+            slot.eofNotified = false;
         }
         decoderCv_.notify_all();
     }
@@ -2068,6 +2126,9 @@ private:
     std::array<TrackSlotState, 2> slots_;
     QueuedNextTrack nextTrack_;
     HttpBytePipe httpPipe_;
+
+    std::atomic<int64_t> gaplessTransitionSeq_{0};
+    std::atomic<int64_t> naturalEofSeq_{0};
 
     std::atomic<bool> activeSlotIsB_{false};
     std::atomic<bool> isPlaying_{false};

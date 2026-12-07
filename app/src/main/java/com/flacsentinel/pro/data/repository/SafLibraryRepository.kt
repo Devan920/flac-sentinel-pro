@@ -17,6 +17,8 @@ import com.flacsentinel.pro.core.model.AuditResult
 import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.CueSheetValidation
 import com.flacsentinel.pro.core.model.LibrarySummary
+import com.flacsentinel.pro.core.model.PlaylistTrackItemUiModel
+import com.flacsentinel.pro.core.model.PlaylistUiModel
 import com.flacsentinel.pro.core.model.ScanProgress
 import com.flacsentinel.pro.core.model.SpectrogramHandle
 import com.flacsentinel.pro.core.model.TrackFilter
@@ -24,8 +26,10 @@ import com.flacsentinel.pro.core.model.TrackMetadata
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.data.local.FingerprintLookupRow
 import com.flacsentinel.pro.data.local.FlacSentinelDatabase
+import com.flacsentinel.pro.data.local.PlaylistEntity
 import com.flacsentinel.pro.data.local.ScanRootEntity
 import com.flacsentinel.pro.data.local.TrackEntity
+import com.flacsentinel.pro.data.local.inferCodecFromFilename
 import com.flacsentinel.pro.domain.CueSheetManager
 import com.flacsentinel.pro.domain.LibraryRepository
 import com.flacsentinel.pro.service.LibraryScanService
@@ -38,6 +42,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -66,6 +71,7 @@ class SafLibraryRepository(
     private val appContext = context.applicationContext
     private val libraryDao = database.libraryDao()
     private val cueSheetDao = database.cueSheetDao()
+    private val playlistDao = database.playlistDao()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val boundedIoDispatcher = Dispatchers.IO.limitedParallelism(DEFAULT_CONCURRENCY)
@@ -87,8 +93,15 @@ class SafLibraryRepository(
     @Volatile
     private var autoVerifySpectralIntegrity: Boolean = true
 
+    @Volatile
+    private var includeLossyM4a: Boolean = false
+
     fun setAutoVerifySpectralIntegrity(enabled: Boolean) {
         autoVerifySpectralIntegrity = enabled
+    }
+
+    fun setIncludeLossyM4a(enabled: Boolean) {
+        includeLossyM4a = enabled
     }
 
     private class CachedSpectrogramEntry(
@@ -230,6 +243,87 @@ class SafLibraryRepository(
             entities.map { cueSheetManager.entityToValidation(it) }
         }.flowOn(Dispatchers.Default)
     }
+
+    override fun observePlaylists(): Flow<List<PlaylistUiModel>> {
+        return combine(
+            playlistDao.observePlaylists(),
+            playlistDao.observeAllPlaylistEntriesJoined()
+        ) { playlists, joinedRows ->
+            val rowsByPlaylist = joinedRows.groupBy { it.playlistId }
+            playlists.map { playlist ->
+                val rawEntries = rowsByPlaylist[playlist.id].orEmpty()
+                val uiEntries = rawEntries.mapIndexed { idx, row ->
+                    PlaylistTrackItemUiModel(
+                        entryId = row.entryId,
+                        position = idx,
+                        track = row.track.toUiModel()
+                    )
+                }
+                val mosaicCovers = uiEntries
+                    .asSequence()
+                    .map { it.track.coverArtUri }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(4)
+                    .toList()
+                PlaylistUiModel(
+                    id = playlist.id,
+                    name = playlist.name,
+                    trackCount = uiEntries.size,
+                    totalDurationMs = uiEntries.sumOf { it.track.durationMs.coerceAtLeast(0L) },
+                    coverArtUris = mosaicCovers,
+                    entries = uiEntries
+                )
+            }
+        }.flowOn(Dispatchers.Default)
+    }
+
+    override suspend fun createPlaylist(name: String, initialTrackIds: List<Long>): Long =
+        withContext(Dispatchers.IO) {
+            val cleanName = name.trim().ifBlank { "Untitled Playlist" }
+            val now = System.currentTimeMillis()
+            val id = playlistDao.upsertPlaylist(
+                PlaylistEntity(
+                    name = cleanName,
+                    createdAtMs = now,
+                    updatedAtMs = now
+                )
+            )
+            if (initialTrackIds.isNotEmpty()) {
+                playlistDao.appendTracks(id, initialTrackIds, now)
+            }
+            id
+        }
+
+    override suspend fun renamePlaylist(playlistId: Long, newName: String) =
+        withContext(Dispatchers.IO) {
+            val clean = newName.trim()
+            if (clean.isNotEmpty()) {
+                playlistDao.renamePlaylist(playlistId, clean, System.currentTimeMillis())
+            }
+        }
+
+    override suspend fun deletePlaylist(playlistId: Long) =
+        withContext(Dispatchers.IO) {
+            playlistDao.deletePlaylist(playlistId)
+        }
+
+    override suspend fun addTracksToPlaylist(playlistId: Long, trackIds: List<Long>) =
+        withContext(Dispatchers.IO) {
+            if (trackIds.isNotEmpty()) {
+                playlistDao.appendTracks(playlistId, trackIds, System.currentTimeMillis())
+            }
+        }
+
+    override suspend fun removeTrackFromPlaylist(entryId: Long) =
+        withContext(Dispatchers.IO) {
+            playlistDao.removeEntryAndReindex(entryId, System.currentTimeMillis())
+        }
+
+    override suspend fun movePlaylistTrack(playlistId: Long, fromIndex: Int, toIndex: Int) =
+        withContext(Dispatchers.IO) {
+            playlistDao.moveTrack(playlistId, fromIndex, toIndex, System.currentTimeMillis())
+        }
 
     override suspend fun addScanRootAndScan(treeUri: Uri) {
         withContext(boundedIoDispatcher) {
@@ -475,7 +569,10 @@ class SafLibraryRepository(
                 if (isUnchanged) {
                     val existingEntity = existingTracksMap[cached!!.documentUri]
                     val dirCover = snapshot.coverByDir[file.relativeDir].orEmpty()
-                    if (existingEntity != null) {
+                    if (existingEntity != null && existingEntity.codec == "AAC" && !includeLossyM4a) {
+                        // Drop previously indexed lossy M4A if user disabled lossy M4A inclusion
+                        activeUris.remove(uriStr)
+                    } else if (existingEntity != null) {
                         val currentCover = existingEntity.coverArtUri
                         val isDownsampledThumb = currentCover.contains("/thumb_") && currentCover.endsWith(".webp")
                         val currentCoverValid = isDownsampledThumb && isCoverUriAccessible(currentCover)
@@ -529,23 +626,25 @@ class SafLibraryRepository(
                                 headerHash = headerHash,
                                 coverArtUri = dirCover
                             )
-                            if (entity.verdict == AuditVerdict.CRC_ERROR.name ||
-                                entity.verdict == AuditVerdict.MD5_MISMATCH.name
-                            ) {
-                                failedCounter.incrementAndGet()
-                            }
-                            auditedCounter.incrementAndGet()
                             val scannedNow = scannedCounter.incrementAndGet()
-
-                            var batchToWrite: List<TrackEntity>? = null
-                            batchMutex.withLock {
-                                upsertBuffer += entity
-                                if (upsertBuffer.size >= UPSERT_BATCH_SIZE) {
-                                    batchToWrite = upsertBuffer.toList()
-                                    upsertBuffer.clear()
+                            if (entity != null) {
+                                if (entity.verdict == AuditVerdict.CRC_ERROR.name ||
+                                    entity.verdict == AuditVerdict.MD5_MISMATCH.name
+                                ) {
+                                    failedCounter.incrementAndGet()
                                 }
+                                auditedCounter.incrementAndGet()
+
+                                var batchToWrite: List<TrackEntity>? = null
+                                batchMutex.withLock {
+                                    upsertBuffer += entity
+                                    if (upsertBuffer.size >= UPSERT_BATCH_SIZE) {
+                                        batchToWrite = upsertBuffer.toList()
+                                        upsertBuffer.clear()
+                                    }
+                                }
+                                batchToWrite?.let { libraryDao.upsertTracks(it) }
                             }
-                            batchToWrite?.let { libraryDao.upsertTracks(it) }
 
                             _scanProgress.update { p ->
                                 p.copy(
@@ -661,7 +760,7 @@ class SafLibraryRepository(
         file: DiscoveredFile,
         headerHash: String,
         coverArtUri: String
-    ): TrackEntity {
+    ): TrackEntity? {
         val audit: AuditResult = if (NativeAudioBridge.isNativeLoaded) {
             try {
                 appContext.contentResolver.openFileDescriptor(file.uri, "r")?.use { pfd ->
@@ -672,6 +771,13 @@ class SafLibraryRepository(
             }
         } else {
             AuditResult(verdict = AuditVerdict.PENDING)
+        }
+
+        val lowerName = file.fileName.lowercase(Locale.US)
+        val detectedCodec = audit.codec.ifBlank { inferCodecFromFilename(file.fileName, file.uri.toString()) }
+        val isM4aContainer = lowerName.endsWith(".m4a") || lowerName.endsWith(".mp4")
+        if (isM4aContainer && detectedCodec == "AAC" && !includeLossyM4a) {
+            return null
         }
 
         // Open a fresh detached fd for Vorbis tag extraction because nativeAuditFlacFd closes its fd
@@ -752,6 +858,7 @@ class SafLibraryRepository(
             drScore = audit.drScore,
             drPeakToRmsDb = audit.drPeakToRmsDb,
             verdict = resolvedVerdict.name,
+            codec = detectedCodec,
             auditedAtMs = System.currentTimeMillis()
         )
     }
@@ -1181,7 +1288,9 @@ class SafLibraryRepository(
             return coverArtUri
         }
 
-        private val SUPPORTED_AUDIO_EXTENSIONS = setOf(".flac", ".wav", ".wave", ".aiff", ".aif")
+        private val SUPPORTED_AUDIO_EXTENSIONS = setOf(
+            ".flac", ".wav", ".wave", ".aiff", ".aif", ".m4a", ".mp4"
+        )
         private val SUPPORTED_AUDIO_MIME_TYPES = setOf(
             "audio/flac",
             "audio/x-flac",
@@ -1191,7 +1300,11 @@ class SafLibraryRepository(
             "audio/wave",
             "audio/vnd.wave",
             "audio/aiff",
-            "audio/x-aiff"
+            "audio/x-aiff",
+            "audio/mp4",
+            "audio/x-m4a",
+            "audio/m4a",
+            "audio/alac"
         )
 
         internal fun isSupportedAudioFile(fileName: String, mimeType: String = ""): Boolean {

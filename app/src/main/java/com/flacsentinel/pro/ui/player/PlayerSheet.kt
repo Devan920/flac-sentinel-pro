@@ -1,9 +1,18 @@
 package com.flacsentinel.pro.ui.player
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,13 +34,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -45,6 +57,7 @@ import coil.request.ImageRequest
 import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.PlaybackControlState
 import com.flacsentinel.pro.core.model.TrackUiModel
+import com.flacsentinel.pro.ui.components.springPressScale
 import kotlinx.coroutines.flow.StateFlow
 
 private val MiniPlayerEmerald = Color(0xFF1ED760)
@@ -52,9 +65,9 @@ private val MiniPlayerAmber = Color(0xFFFFB454)
 private val MiniPlayerCrimson = Color(0xFFFF4D6D)
 
 /**
- * Floating Glass Mini-Player Bar pinned above bottom navigation:
- * displays 42.dp artwork, title + lossless spec subtitle, Play/Pause, Skip Next,
- * and a 2.dp bottom-edge emerald progress bar.
+ * Persistent glassmorphic Floating Mini-Player Bar docked smoothly above bottom navigation:
+ * displays rounded artwork, marquee scrolling track title, artist + format badge,
+ * spring-animated Play/Pause & Next controls, swipe gestures, and hairline progress track.
  */
 @Composable
 fun MiniPlayerBar(
@@ -69,9 +82,13 @@ fun MiniPlayerBar(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val trackKey = "${currentTrack.documentUri}_${currentTrack.id}"
+
     val dur = (playbackState.durationMs.takeIf { it > 0L } ?: currentTrack.durationMs).coerceAtLeast(1L)
     val bitDepth = playbackState.bitDepth.takeIf { it > 0 } ?: currentTrack.bitDepth.takeIf { it > 0 } ?: 24
-    val codec = detectSourceCodecLabel(currentTrack.fileName, currentTrack.documentUri)
+    val codec = currentTrack.codec.ifBlank {
+        detectSourceCodecLabel(currentTrack.fileName, currentTrack.documentUri)
+    }
 
     val isSuspect = currentTrack.verdict == AuditVerdict.FAKE_HIRES_UPSAMPLE ||
         currentTrack.verdict == AuditVerdict.LOSSY_TRANSCODE_SUSPECT
@@ -87,18 +104,57 @@ fun MiniPlayerBar(
     val specSubtitle = when {
         isCorrupt -> "${bitDepth}-BIT • CRC WARN"
         isSuspect -> "${bitDepth}-BIT • UPSAMPLED"
-        else -> "${bitDepth}-BIT • LOSSLESS"
+        else -> "${bitDepth}-BIT • $codec"
     }
+
+    var dragX by remember(trackKey) { mutableFloatStateOf(0f) }
+    var dragY by remember(trackKey) { mutableFloatStateOf(0f) }
+
+    val playInteraction = remember { MutableInteractionSource() }
+    val nextInteraction = remember { MutableInteractionSource() }
 
     Surface(
         onClick = {
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             onExpand()
         },
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(trackKey) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragX = 0f },
+                    onHorizontalDrag = { _, delta -> dragX += delta },
+                    onDragEnd = {
+                        when {
+                            dragX < -75f -> {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSkipNext()
+                            }
+                            dragX > 75f -> {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSkipPrevious()
+                            }
+                        }
+                        dragX = 0f
+                    }
+                )
+            }
+            .pointerInput(trackKey) {
+                detectVerticalDragGestures(
+                    onDragStart = { dragY = 0f },
+                    onVerticalDrag = { _, delta -> dragY += delta },
+                    onDragEnd = {
+                        if (dragY < -50f) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onExpand()
+                        }
+                        dragY = 0f
+                    }
+                )
+            },
         shape = RoundedCornerShape(16.dp),
-        color = Color(0xE6121216),
-        border = BorderStroke(1.dp, Color(0x1FFFFFFF))
+        color = Color(0xEB12151C),
+        border = BorderStroke(1.dp, Color(0x22FFFFFF))
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -107,36 +163,41 @@ fun MiniPlayerBar(
                     .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0E1621))
-                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val coverUri = currentTrack.coverArtUri
-                    if (coverUri.isNotBlank()) {
-                        val request = remember(coverUri) {
-                            ImageRequest.Builder(context)
-                                .data(coverUri)
-                                .size(256, 256)
-                                .crossfade(150)
-                                .build()
+                AnimatedContent(
+                    targetState = trackKey to currentTrack.coverArtUri,
+                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(200)) },
+                    label = "miniArtFade"
+                ) { (activeKey, coverUri) ->
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF0E1621))
+                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (coverUri.isNotBlank()) {
+                            val request = remember(activeKey, coverUri) {
+                                ImageRequest.Builder(context)
+                                    .data(coverUri)
+                                    .size(256, 256)
+                                    .crossfade(150)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = request,
+                                contentDescription = currentTrack.album,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Album,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.28f),
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
-                        AsyncImage(
-                            model = request,
-                            contentDescription = currentTrack.album,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Album,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.25f),
-                            modifier = Modifier.size(22.dp)
-                        )
                     }
                 }
 
@@ -152,14 +213,14 @@ fun MiniPlayerBar(
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE, velocity = 36.dp)
                     )
                     Text(
-                        text = "$specSubtitle • $codec",
-                        fontSize = 10.sp,
+                        text = "${currentTrack.artist.ifBlank { "Unknown Artist" }} • $specSubtitle",
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = accentColor,
-                        letterSpacing = 0.4.sp,
+                        letterSpacing = 0.3.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -170,13 +231,16 @@ fun MiniPlayerBar(
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onTogglePlayPause()
                     },
-                    modifier = Modifier.size(40.dp)
+                    interactionSource = playInteraction,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .springPressScale(playInteraction)
                 ) {
                     Icon(
                         imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = if (playbackState.isPlaying) "Pause" else "Play",
                         tint = Color.White,
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(30.dp)
                     )
                 }
 
@@ -185,7 +249,10 @@ fun MiniPlayerBar(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSkipNext()
                     },
-                    modifier = Modifier.size(36.dp)
+                    interactionSource = nextInteraction,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .springPressScale(nextInteraction)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
@@ -196,7 +263,6 @@ fun MiniPlayerBar(
                 }
             }
 
-            // Isolated 2.dp thin emerald progress bar (only this Canvas recomposes on position ticks)
             IsolatedMiniProgressTrack(
                 positionFlow = positionFlow,
                 durationMs = dur,

@@ -15,10 +15,10 @@ android {
 
     val propVersionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
         ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
-        ?: 1
+        ?: 2
     val propVersionName = providers.gradleProperty("versionName").orNull?.takeIf { it.isNotBlank() }
         ?: System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }
-        ?: if (System.getenv("GITHUB_RUN_NUMBER") != null) "1.0.$propVersionCode" else "1.0.0"
+        ?: if (System.getenv("GITHUB_RUN_NUMBER") != null) "2.0.$propVersionCode" else "2.0.0"
     val propGithubOwner = providers.gradleProperty("githubOwner").orNull?.takeIf { it.isNotBlank() }
         ?: System.getenv("GITHUB_REPOSITORY_OWNER")?.takeIf { it.isNotBlank() }
         ?: "Devan920"

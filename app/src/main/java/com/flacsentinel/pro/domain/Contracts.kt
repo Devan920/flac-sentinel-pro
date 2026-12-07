@@ -10,6 +10,7 @@ import com.flacsentinel.pro.core.model.OtaReleaseInfo
 import com.flacsentinel.pro.core.model.OtaUpdateState
 import com.flacsentinel.pro.core.model.PlaybackControlState
 import com.flacsentinel.pro.core.model.PlaybackTelemetry
+import com.flacsentinel.pro.core.model.PlaylistUiModel
 import com.flacsentinel.pro.core.model.RemoteServerConfig
 import com.flacsentinel.pro.core.model.RemoteTrackItem
 import com.flacsentinel.pro.core.model.RepeatMode
@@ -39,6 +40,14 @@ interface LibraryRepository {
     suspend fun getTrackById(trackId: Long): TrackUiModel?
     suspend fun loadSpectrogram(track: TrackUiModel, timeBins: Int = 512, freqBins: Int = 256): SpectrogramHandle?
     fun trimSpectrogramCache(level: Int)
+
+    fun observePlaylists(): Flow<List<PlaylistUiModel>>
+    suspend fun createPlaylist(name: String, initialTrackIds: List<Long> = emptyList()): Long
+    suspend fun renamePlaylist(playlistId: Long, newName: String)
+    suspend fun deletePlaylist(playlistId: Long)
+    suspend fun addTracksToPlaylist(playlistId: Long, trackIds: List<Long>)
+    suspend fun removeTrackFromPlaylist(entryId: Long)
+    suspend fun movePlaylistTrack(playlistId: Long, fromIndex: Int, toIndex: Int)
 }
 
 interface CueWorkflowController {
@@ -70,6 +79,7 @@ interface PlaybackCoordinator {
     val repeatMode: StateFlow<RepeatMode>
 
     suspend fun playTrack(track: TrackUiModel, queueTracks: List<TrackUiModel> = listOf(track))
+    suspend fun playNext(track: TrackUiModel)
     suspend fun playRemoteTrack(remoteTrack: RemoteTrackItem)
     fun togglePlayPause()
     fun pause()
@@ -88,6 +98,7 @@ interface PlaybackCoordinator {
     fun clearAbComparison()
 
     fun requestUsbDacPermission()
+    fun handleMediaButtonKeyEvent(keyCode: Int, repeatCount: Int = 0): Boolean
 }
 
 interface SettingsController {
@@ -105,6 +116,8 @@ interface SettingsController {
     fun markBatteryPromptDismissed()
     fun setOnboardingCompleted(completed: Boolean)
     fun setSpectralThresholdKhz(thresholdKhz: Float)
+    fun setAutoGroupAlbums(enabled: Boolean)
+    fun setIncludeLossyM4a(enabled: Boolean)
 }
 
 interface UpdateController {

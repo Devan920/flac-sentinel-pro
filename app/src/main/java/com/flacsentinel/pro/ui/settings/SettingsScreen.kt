@@ -1,8 +1,11 @@
 package com.flacsentinel.pro.ui.settings
 
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,47 +13,41 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Analytics
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.BrightnessHigh
-import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Biotech
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.CloudDownload
-import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Verified
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -70,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -81,57 +79,51 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flacsentinel.pro.BuildConfig
 import com.flacsentinel.pro.core.model.OtaUpdateState
 import com.flacsentinel.pro.core.model.PlaybackControlState
+import com.flacsentinel.pro.core.model.PlaybackTier
 import com.flacsentinel.pro.core.model.UsbDacInfo
+import com.flacsentinel.pro.ui.components.formatShortSpec
+import com.flacsentinel.pro.ui.components.springPressScale
 import java.util.Locale
+import kotlin.math.roundToInt
 
-private val SettingsEmerald = Color(0xFF1ED760)
-private val SettingsAmber = Color(0xFFFFB454)
+private val SettingsTopGlow = Color(0xFF162436)
 private val SettingsObsidian = Color(0xFF06080C)
-
-private data class SampleRateOption(
-    val rateHz: Int,
-    val label: String
-)
-
-private val MAX_SAMPLE_RATE_OPTIONS = listOf(
-    SampleRateOption(0, "Native (Auto)"),
-    SampleRateOption(96000, "96 kHz"),
-    SampleRateOption(192000, "192 kHz"),
-    SampleRateOption(384000, "384 kHz")
-)
+private val SettingsCardFill = Color(0xCC111824)
+private val SettingsCardBorder = Color(0x1FFFFFFF)
+private val SettingsEmerald = Color(0xFF1ED760)
+private val SettingsCyan = Color(0xFF38BDF8)
+private val SettingsAmber = Color(0xFFFFB454)
+private val SettingsDividerColor = Color(0x14FFFFFF)
 
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     dacName: String,
     dacLocked: Boolean,
-    attachedDac: UsbDacInfo? = null,
-    playbackState: PlaybackControlState = PlaybackControlState(),
+    attachedDac: UsbDacInfo?,
+    playbackState: PlaybackControlState,
     cueIssueCount: Int,
-    mountedRootsCount: Int = 0,
-    totalTracksCount: Int = 0,
+    mountedRootsCount: Int,
+    totalTracksCount: Int,
     bottomInsetPadding: Dp,
     onBack: () -> Unit,
-    onOpenFolders: () -> Unit = {},
-    onRescanLibrary: () -> Unit = {},
+    onOpenFolders: () -> Unit,
+    onRescanLibrary: () -> Unit,
     onOpenSignalPath: () -> Unit,
-    onRequestUsbPermission: () -> Unit = {},
-    onOpenDeepAudit: () -> Unit = {},
-    onOpenSpectrogramInspector: () -> Unit = {},
-    onOpenCueTools: () -> Unit = {},
-    onOpenMetadataFetcher: () -> Unit = {},
-    onOpenRemoteLibrary: () -> Unit = {},
-    onReplayOnboarding: () -> Unit = {},
+    onRequestUsbPermission: () -> Unit,
+    onOpenDeepAudit: () -> Unit,
+    onOpenSpectrogramInspector: () -> Unit,
+    onOpenCueTools: () -> Unit,
+    onOpenMetadataFetcher: () -> Unit,
+    onOpenRemoteLibrary: () -> Unit,
+    onReplayOnboarding: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptics = LocalHapticFeedback.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val otaState by viewModel.otaState.collectAsStateWithLifecycle()
+    val haptics = LocalHapticFeedback.current
 
-    var rateMenuExpanded by remember { mutableStateOf(false) }
-    var isBatteryUnrestricted by remember {
-        mutableStateOf(viewModel.isIgnoringBatteryOptimizations())
-    }
+    var isBatteryUnrestricted by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations()) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -143,694 +135,416 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val ambientBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF131F30),
-                Color(0xFF080B10),
-                SettingsObsidian
-            )
-        )
+    val backdropBrush = remember {
+        Brush.verticalGradient(colors = listOf(SettingsTopGlow, SettingsObsidian))
     }
-
-    val statusTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val selectedRateLabel = MAX_SAMPLE_RATE_OPTIONS
-        .firstOrNull { it.rateHz == settings.maxOutputSampleRateHz }
-        ?.label ?: "Native (Auto)"
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ambientBrush)
+            .background(backdropBrush)
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
             contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = statusTopPadding + 10.dp,
-                bottom = bottomInsetPadding + 28.dp
+                start = 16.dp,
+                end = 16.dp,
+                top = 10.dp,
+                bottom = bottomInsetPadding + 20.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Flagship Top Bar
-            item(key = "settings_top_bar") {
+            // Top Bar
+            item(key = "settings_topbar") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     IconButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onBack()
                         },
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, SettingsCardBorder, CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back",
                             tint = Color.White,
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    Text(
-                        text = "Settings",
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color.White
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Settings",
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            letterSpacing = (-0.4).sp
+                        )
+                        Text(
+                            text = "Hi-Res Engine • Forensic Lab • OTA Updates",
+                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.58f)
+                        )
+                    }
+                }
+            }
+
+            // Hero Hardware DAC Card
+            item(key = "settings_hero_dac") {
+                DacHardwareHeroCard(
+                    dacName = dacName,
+                    dacLocked = dacLocked,
+                    attachedDac = attachedDac,
+                    playbackState = playbackState,
+                    onOpenSignalPath = onOpenSignalPath,
+                    onRequestUsbPermission = onRequestUsbPermission
+                )
+            }
+
+            // SECTION 1: AUDIO & BIT-PERFECT ENGINE
+            item(key = "sec_audio_engine") {
+                SettingsGroupSection(title = "AUDIO & BIT-PERFECT ENGINE") {
+                    SettingsSwitchRow(
+                        title = "Exclusive USB DAC Mode",
+                        subtitle = "Direct UAC2 hardware access bypassing Android AudioFlinger",
+                        checked = settings.usbExclusiveModeEnabled,
+                        onCheckedChange = viewModel::setUsbExclusiveModeEnabled
+                    )
+                    SettingsGroupDivider()
+
+                    val halTitle = if (Build.VERSION.SDK_INT >= 34) {
+                        "Android ${Build.VERSION.RELEASE} Bit-Perfect HAL"
+                    } else {
+                        "Direct Hardware Mixer Path"
+                    }
+                    val halSub = when {
+                        playbackState.activeTier == PlaybackTier.USB_UAC2_EXCLUSIVE ->
+                            "Bypassed via direct USB UAC2 kernel/endpoint transport"
+                        playbackState.halMixerBitPerfect ->
+                            "Active: ${playbackState.halActiveMixerSummary.ifBlank { "MixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT" }}"
+                        playbackState.oboeExclusive ->
+                            "AAudio / Oboe Exclusive stream active (${playbackState.oboeSampleRate / 1000} kHz)"
+                        else -> "Tap to inspect real-time mixer attributes & hardware path"
+                    }
+                    SettingsActionRow(
+                        icon = Icons.Rounded.GraphicEq,
+                        iconTint = if (playbackState.halMixerBitPerfect || playbackState.dacLocked) SettingsEmerald else SettingsCyan,
+                        title = halTitle,
+                        subtitle = halSub,
+                        badge = when {
+                            playbackState.halMixerBitPerfect || playbackState.dacLocked -> "LOCKED"
+                            playbackState.oboeExclusive -> "EXCLUSIVE"
+                            else -> "PATH"
+                        },
+                        badgeColor = SettingsEmerald,
+                        onClick = onOpenSignalPath
+                    )
+                    SettingsGroupDivider()
+
+                    // Safe Startup Volume Limit Slider
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "USB DAC Safe Startup Volume",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Attenuates output before USB URBs start (protects IEMs)",
+                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.56f)
+                                )
+                            }
+                            Text(
+                                text = "${settings.defaultStartupVolumePercent}%",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = SettingsEmerald
+                            )
+                        }
+                        Slider(
+                            value = settings.defaultStartupVolumePercent.toFloat().coerceIn(5f, 100f),
+                            onValueChange = { raw ->
+                                viewModel.setDefaultStartupVolumePercent((raw / 5f).roundToInt() * 5)
+                            },
+                            valueRange = 5f..100f,
+                            steps = 18,
+                            colors = SliderDefaults.colors(
+                                thumbColor = SettingsEmerald,
+                                activeTrackColor = SettingsEmerald,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                            )
+                        )
+                    }
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "Sample Rate Pass-Through",
+                        subtitle = "Match DAC clock to native source rate (44.1 – 384 kHz)",
+                        checked = settings.sampleRatePassthroughEnabled,
+                        onCheckedChange = viewModel::setSampleRatePassthroughEnabled
+                    )
+                    SettingsGroupDivider()
+
+                    // Max Sample Rate Limit Selector
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Max Output Sample Rate",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val rateOptions = listOf(0 to "Native", 96_000 to "96k", 192_000 to "192k", 384_000 to "384k")
+                            rateOptions.forEach { (hz, label) ->
+                                val selected = settings.maxOutputSampleRateHz == hz
+                                Surface(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.setMaxOutputSampleRateHz(hz)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) SettingsEmerald else Color.White.copy(alpha = 0.06f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) SettingsEmerald else Color.White.copy(alpha = 0.12f)
+                                    )
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) SettingsObsidian else Color.White,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "32-Bit Float Precision Pipeline",
+                        subtitle = "Preserve full headroom for ReplayGain & 24-bit scaling",
+                        checked = settings.floatPrecisionEnabled,
+                        onCheckedChange = viewModel::setFloatPrecisionEnabled
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "Gapless Playback",
+                        subtitle = "Zero-sample seam between continuous live or album tracks",
+                        checked = settings.gaplessPlaybackEnabled,
+                        onCheckedChange = viewModel::setGaplessPlaybackEnabled
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "ReplayGain Loudness Normalization",
+                        subtitle = "Balance track gain using integrated LUFS / album gain",
+                        checked = settings.replayGainEnabled,
+                        onCheckedChange = viewModel::setReplayGainEnabled
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "Keep Screen On",
+                        subtitle = "Prevent sleep while monitoring live spectral & DAC telemetry",
+                        checked = settings.keepScreenOnEnabled,
+                        onCheckedChange = viewModel::setKeepScreenOnEnabled
                     )
                 }
             }
 
-            // 2. Hero DAC & Engine Status Card
-            item(key = "settings_hero_dac_card") {
-                val isUsbAttached = attachedDac?.isAttached == true
-                val isUsbPermissionGranted = attachedDac?.hasPermission == true
-                val isUsbExclusiveActive = isUsbAttached && isUsbPermissionGranted && settings.usbExclusiveModeEnabled
-                val isUsbPendingOrDenied = isUsbAttached && (!isUsbPermissionGranted || !settings.usbExclusiveModeEnabled)
+            // SECTION 2: LIBRARY & STORAGE
+            item(key = "sec_library_storage") {
+                SettingsGroupSection(title = "LIBRARY & STORAGE") {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.FolderOpen,
+                        iconTint = SettingsEmerald,
+                        title = "Manage Music Folders",
+                        subtitle = "$mountedRootsCount SAF storage folder${if (mountedRootsCount == 1) "" else "s"} mounted",
+                        onClick = onOpenFolders
+                    )
+                    SettingsGroupDivider()
 
-                val lockedRateHz = playbackState.oboeSampleRate.takeIf { it > 0 }
-                    ?: playbackState.sampleRate.takeIf { it > 0 }
-                    ?: 44100
-                val lockedRateLabel = if (lockedRateHz % 1000 == 0) {
-                    "${lockedRateHz / 1000} kHz"
-                } else {
-                    String.format(Locale.US, "%.1f kHz", lockedRateHz / 1000.0)
-                }
-                val lockedBits = playbackState.bitDepth.takeIf { it > 0 } ?: 24
-                val realDacProductName = attachedDac?.productName?.takeIf { it.isNotBlank() } ?: dacName
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Refresh,
+                        iconTint = SettingsCyan,
+                        title = "Rescan Music Library",
+                        subtitle = "$totalTracksCount lossless masters indexed in Room WAL cache",
+                        onClick = onRescanLibrary
+                    )
+                    SettingsGroupDivider()
 
-                val cardTint = when {
-                    isUsbExclusiveActive -> SettingsEmerald
-                    isUsbAttached && attachedDac?.permissionDenied == true -> SettingsAmber
-                    else -> Color.White.copy(alpha = 0.78f)
-                }
-                val cardBg = if (isUsbExclusiveActive) {
-                    SettingsEmerald.copy(alpha = 0.09f)
-                } else if (isUsbPendingOrDenied) {
-                    SettingsAmber.copy(alpha = 0.07f)
-                } else {
-                    Color.White.copy(alpha = 0.06f)
-                }
-                val cardBorder = if (isUsbExclusiveActive) {
-                    SettingsEmerald.copy(alpha = 0.50f)
-                } else if (isUsbPendingOrDenied) {
-                    SettingsAmber.copy(alpha = 0.42f)
-                } else {
-                    Color.White.copy(alpha = 0.14f)
-                }
+                    SettingsSwitchRow(
+                        title = "Auto-Group Multi-Disc Albums",
+                        subtitle = "Merge Disc 1 / CD 2 folders & featured artists under Album Artist",
+                        checked = settings.autoGroupAlbums,
+                        onCheckedChange = viewModel::setAutoGroupAlbums
+                    )
+                    SettingsGroupDivider()
 
-                val statusHeader = when {
-                    isUsbExclusiveActive && dacLocked -> "BIT-PERFECT ENGINE • HARDWARE LOCKED"
-                    isUsbExclusiveActive -> "BIT-PERFECT ENGINE • USB DAC EXCLUSIVE"
-                    isUsbAttached && attachedDac?.permissionDenied == true -> "BIT-PERFECT ENGINE • USB PERMISSION DENIED"
-                    isUsbAttached && !isUsbPermissionGranted -> "BIT-PERFECT ENGINE • USB PERMISSION REQUIRED"
-                    else -> "BIT-PERFECT ENGINE • STANDBY"
-                }
+                    SettingsSwitchRow(
+                        title = "Include Lossy M4A (AAC)",
+                        subtitle = "Keep standard Apple AAC .m4a alongside lossless Apple ALAC",
+                        checked = settings.includeLossyM4a,
+                        onCheckedChange = viewModel::setIncludeLossyM4a
+                    )
+                    SettingsGroupDivider()
 
-                val primaryHeadline = when {
-                    isUsbExclusiveActive -> realDacProductName
-                    else -> "INTERNAL / OS MIXER"
+                    SettingsActionRow(
+                        icon = Icons.Rounded.CloudQueue,
+                        iconTint = SettingsCyan,
+                        title = "Remote / NAS Lossless Servers",
+                        subtitle = "Connect Subsonic, Navidrome, or Plex high-res endpoints",
+                        onClick = onOpenRemoteLibrary
+                    )
                 }
+            }
 
-                val secondaryLine = when {
-                    isUsbExclusiveActive -> {
-                        val ratesNote = attachedDac?.supportedSampleRates
-                            ?.takeIf { it.isNotEmpty() }
-                            ?.let { "${it.first() / 1000}–${it.last() / 1000} kHz" }
-                            ?: "Direct PCM"
-                        "${lockedBits}-BIT / $lockedRateLabel • USB DAC EXCLUSIVE · $ratesNote"
-                    }
-                    isUsbAttached && !isUsbPermissionGranted ->
-                        "$realDacProductName detected · Tap to grant UsbManager access"
-                    isUsbAttached ->
-                        "$realDacProductName · Exclusive USB DAC Mode disabled"
-                    else ->
-                        "${lockedBits}-BIT / $lockedRateLabel • ${if (dacName.contains("Oboe", ignoreCase = true)) dacName else "$dacName • Oboe Fallback"}"
+            // SECTION 3: FORENSIC AUDIO LAB
+            item(key = "sec_forensic_lab") {
+                SettingsGroupSection(title = "FORENSIC AUDIO LAB") {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Biotech,
+                        iconTint = SettingsEmerald,
+                        title = "Deep FFT Integrity Audit",
+                        subtitle = "Detect upsampled lossless fakes, MD5/CRC faults & export reports",
+                        onClick = onOpenDeepAudit
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Analytics,
+                        iconTint = SettingsCyan,
+                        title = "Pinch-to-Zoom Spectrogram",
+                        subtitle = "SoX 120 dB FFT waterfall inspector & A/B wipe comparator",
+                        onClick = onOpenSpectrogramInspector
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Album,
+                        iconTint = SettingsAmber,
+                        title = "CUE Sheet Validator & Splitter",
+                        subtitle = if (cueIssueCount > 0) "$cueIssueCount CUE alignment warning${if (cueIssueCount == 1) "" else "s"} detected" else "Verify single-image FLAC + .cue index boundaries",
+                        badge = if (cueIssueCount > 0) "$cueIssueCount" else null,
+                        badgeColor = SettingsAmber,
+                        onClick = onOpenCueTools
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Verified,
+                        iconTint = SettingsEmerald,
+                        title = "Auto-Fetch Cover Art & Tags",
+                        subtitle = "AcoustID Chromaprint fingerprint lookup + MusicBrainz artwork",
+                        onClick = onOpenMetadataFetcher
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsSwitchRow(
+                        title = "Auto Spectral Verification on Scan",
+                        subtitle = "Run KissFFT ultrasonic cutoff check automatically for new imports",
+                        checked = settings.autoVerifySpectralIntegrity,
+                        onCheckedChange = viewModel::setAutoVerifySpectralIntegrity
+                    )
                 }
+            }
 
-                Surface(
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (isUsbAttached && !isUsbPermissionGranted) {
-                            onRequestUsbPermission()
+            // SECTION 4: APP UPDATES & ABOUT
+            item(key = "sec_updates_about") {
+                SettingsGroupSection(title = "APP UPDATES & ABOUT") {
+                    OtaVersionRow(
+                        otaState = otaState,
+                        onCheckUpdates = { viewModel.checkForUpdates(silent = false) },
+                        onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                        onInstallReady = viewModel::triggerInstall
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsActionRow(
+                        icon = Icons.Rounded.BatteryChargingFull,
+                        iconTint = if (isBatteryUnrestricted) SettingsEmerald else SettingsAmber,
+                        title = "Background Playback Protection",
+                        subtitle = if (isBatteryUnrestricted) {
+                            "Battery optimization disabled — crackle-free USB background audio"
                         } else {
-                            onOpenSignalPath()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(18.dp),
-                    color = cardBg,
-                    border = BorderStroke(1.dp, cardBorder)
-                ) {
-                    Row(
+                            "Recommended: Allow Unrestricted usage so Android won't pause DACs"
+                        },
+                        badge = if (isBatteryUnrestricted) "UNRESTRICTED" else "FIX",
+                        badgeColor = if (isBatteryUnrestricted) SettingsEmerald else SettingsAmber,
+                        onClick = { viewModel.requestIgnoreBatteryOptimizations() }
+                    )
+                    SettingsGroupDivider()
+
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Info,
+                        iconTint = Color.White.copy(alpha = 0.78f),
+                        title = "Replay Onboarding Tour",
+                        subtitle = "Review bit-perfect audio routing & forensic tool walkthrough",
+                        onClick = onReplayOnboarding
+                    )
+                    SettingsGroupDivider()
+
+                    // Developer & Engine Credits Footer
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (isUsbExclusiveActive) SettingsEmerald.copy(alpha = 0.16f)
-                                    else Color.White.copy(alpha = 0.08f)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (isUsbAttached) Icons.Rounded.Usb else Icons.Rounded.Memory,
-                                contentDescription = null,
-                                tint = if (isUsbExclusiveActive) SettingsEmerald else cardTint,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Verified,
-                                    contentDescription = null,
-                                    tint = if (isUsbExclusiveActive) SettingsEmerald else cardTint,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = statusHeader,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.7.sp,
-                                    color = if (isUsbExclusiveActive) SettingsEmerald else cardTint,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Text(
-                                text = primaryHeadline,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = secondaryLine,
-                                fontSize = 12.sp,
-                                color = Color.White.copy(alpha = 0.68f),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = "Signal Path",
-                            tint = if (isUsbExclusiveActive) SettingsEmerald.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.55f),
-                            modifier = Modifier.size(22.dp)
+                        Text(
+                            text = "FLAC Sentinel Pro v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
                         )
-                    }
-                }
-            }
-
-            // 3. Section 1: HI-RES AUDIO & USB DAC OUTPUT
-            item(key = "section_hi_res_dac") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSectionHeader("HI-RES AUDIO & USB DAC OUTPUT")
-
-                    GroupedSettingsCard {
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Usb,
-                            title = "Exclusive USB DAC Mode",
-                            subtitle = "Bypass Android OS audio mixer for bit-perfect hardware DAC output",
-                            checked = settings.usbExclusiveModeEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setUsbExclusiveModeEnabled(enabled)
-                            }
+                        Text(
+                            text = "Developed by Devanarayanan",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SettingsEmerald
                         )
-
-                        GroupRowDivider()
-
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Speed,
-                            title = "Bit-Perfect Sample Rate Pass-Through",
-                            subtitle = "Match hardware DAC clock directly to source rate (44.1 kHz – 384 kHz) without resampling",
-                            checked = settings.sampleRatePassthroughEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setSampleRatePassthroughEnabled(enabled)
-                            }
+                        Text(
+                            text = "Audio Stack: libFLAC, ALAC (MediaCodec), Google Oboe, KissFFT",
+                            fontSize = 11.sp,
+                            color = Color.White.copy(alpha = 0.56f)
                         )
-
-                        GroupRowDivider()
-
-                        // Interactive Max Output Sample Rate Selector Row
-                        Box {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        rateMenuExpanded = true
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SettingsRowIcon(icon = Icons.Rounded.HighQuality)
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(horizontal = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = "Max Output Sample Rate",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color.White
-                                    )
-                                    Text(
-                                        text = "Ceiling when USB DAC clock scaling is active",
-                                        fontSize = 12.sp,
-                                        color = Color.White.copy(alpha = 0.58f)
-                                    )
-                                }
-                                Surface(
-                                    shape = CircleShape,
-                                    color = SettingsEmerald.copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, SettingsEmerald.copy(alpha = 0.40f))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = selectedRateLabel,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = SettingsEmerald
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = null,
-                                            tint = SettingsEmerald,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            DropdownMenu(
-                                expanded = rateMenuExpanded,
-                                onDismissRequest = { rateMenuExpanded = false },
-                                containerColor = Color(0xFF141D2A)
-                            ) {
-                                MAX_SAMPLE_RATE_OPTIONS.forEach { option ->
-                                    val selected = option.rateHz == settings.maxOutputSampleRateHz
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = option.label,
-                                                color = if (selected) SettingsEmerald else Color.White,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        },
-                                        trailingIcon = {
-                                            if (selected) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Check,
-                                                    contentDescription = null,
-                                                    tint = SettingsEmerald,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            rateMenuExpanded = false
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            viewModel.setMaxOutputSampleRateHz(option.rateHz)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        GroupRowDivider()
-
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Tune,
-                            title = "Floating-Point / 32-Bit Precision",
-                            subtitle = "High-headroom internal DSP processing",
-                            checked = settings.floatPrecisionEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setFloatPrecisionEnabled(enabled)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.Memory,
-                            title = "Signal Path & Clock Telemetry",
-                            subtitle = "Inspect Oboe Exclusive / UAC2 mixer hardware state",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenSignalPath()
-                            }
-                        )
-                    }
-                }
-            }
-
-            // 4. Section 2: PLAYBACK, GAPLESS & PROTECTION
-            item(key = "section_playback_gapless") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSectionHeader("PLAYBACK, GAPLESS & PROTECTION")
-
-                    GroupedSettingsCard {
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.GraphicEq,
-                            title = "Gapless Playback",
-                            subtitle = "Zero-silence seamless transitions between album tracks",
-                            checked = settings.gaplessPlaybackEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setGaplessPlaybackEnabled(enabled)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.AutoAwesome,
-                            title = "Volume Normalization / ReplayGain",
-                            subtitle = if (settings.replayGainEnabled) {
-                                "LUFS loudness normalization (-16 dB target)"
-                            } else {
-                                "Disabled for Bit-Perfect"
-                            },
-                            checked = settings.replayGainEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setReplayGainEnabled(enabled)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.BrightnessHigh,
-                            title = "Keep Screen On While Playing",
-                            subtitle = "Keep live telemetry and artwork illuminated during playback",
-                            checked = settings.keepScreenOnEnabled,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setKeepScreenOnEnabled(enabled)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.requestIgnoreBatteryOptimizations()
-                                }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsRowIcon(icon = Icons.Rounded.BatteryChargingFull)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "Background Playback Protection",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = if (isBatteryUnrestricted) {
-                                        "Unrestricted battery active — crackle-free background audio"
-                                    } else {
-                                        "Tap to exempt FLAC Sentinel Pro from Android Doze throttling"
-                                    },
-                                    fontSize = 12.sp,
-                                    color = Color.White.copy(alpha = 0.58f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            val pillColor = if (isBatteryUnrestricted) SettingsEmerald else SettingsAmber
-                            Surface(
-                                shape = CircleShape,
-                                color = pillColor.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.42f))
-                            ) {
-                                Text(
-                                    text = if (isBatteryUnrestricted) "UNRESTRICTED" else "RESTRICTED",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = pillColor,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. Section 3: FORENSIC TOOLS & LIBRARY
-            item(key = "section_verification_library") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSectionHeader("FORENSIC TOOLS & LIBRARY")
-
-                    GroupedSettingsCard {
-                        SettingsActionRow(
-                            icon = Icons.Rounded.Analytics,
-                            title = "Deep FFT Library Audit",
-                            subtitle = "Batch-scan every track for upsampled lossy transcodes & CRC/MD5 health",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenDeepAudit()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.GraphicEq,
-                            title = "Pinch-to-Zoom Spectrogram",
-                            subtitle = "STFT frequency inspector & dual-track A/B wipe comparison",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenSpectrogramInspector()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                            title = "CUE Sheet Repair & Track Splitter",
-                            subtitle = if (cueIssueCount > 0) {
-                                "$cueIssueCount CUE linkage issue${if (cueIssueCount == 1) "" else "s"} detected — tap to repair or split"
-                            } else {
-                                "Split single-file album images & repair CUE sheets"
-                            },
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            trailingTint = if (cueIssueCount > 0) SettingsAmber else Color.White.copy(alpha = 0.50f),
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenCueTools()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.Album,
-                            title = "Metadata & Cover Art Fetcher",
-                            subtitle = "Fetch missing album artwork, MusicBrainz tags & LRC lyrics",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenMetadataFetcher()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.CloudDownload,
-                            title = "Remote Library Bridge",
-                            subtitle = "Stream lossless FLAC from Navidrome, Subsonic & WebDAV servers",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenRemoteLibrary()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Verified,
-                            title = "Auto-Verify Spectral Integrity",
-                            subtitle = "Automatically flag fake MP3-to-FLAC upscaled tracks during scan",
-                            checked = settings.autoVerifySpectralIntegrity,
-                            onCheckedChange = { enabled ->
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.setAutoVerifySpectralIntegrity(enabled)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.FolderOpen,
-                            title = "Manage Music Folders",
-                            subtitle = "$mountedRootsCount mounted folder${if (mountedRootsCount == 1) "" else "s"} • $totalTracksCount indexed tracks",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenFolders()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.Refresh,
-                            title = "Rescan Audio Library",
-                            subtitle = "Re-index mounted folders & run integrity check",
-                            trailingIcon = Icons.Rounded.Refresh,
-                            trailingTint = SettingsEmerald,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onRescanLibrary()
-                            }
-                        )
-                    }
-                }
-            }
-
-            // 6. Section 4: ABOUT & CREDITS
-            item(key = "section_about") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSectionHeader("ABOUT & CREDITS")
-
-                    GroupedSettingsCard {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsRowIcon(icon = Icons.Rounded.Info)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = "FLAC Sentinel Pro • Native Oboe Audio Engine",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • libFLAC · KissFFT · USB UAC2",
-                                    fontSize = 12.sp,
-                                    color = Color.White.copy(alpha = 0.58f)
-                                )
-                            }
-                        }
-
-                        GroupRowDivider()
-
-                        val otaSubtitle = when (val st = otaState) {
-                            OtaUpdateState.Idle -> "Check GitHub Releases for app updates"
-                            OtaUpdateState.Checking -> "Checking for updates..."
-                            is OtaUpdateState.UpToDate -> "Up to date (v${st.currentVersion})"
-                            is OtaUpdateState.UpdateAvailable -> "Update available: ${st.release.tagName}"
-                            is OtaUpdateState.Downloading -> "Downloading update ${st.progressPercent}%..."
-                            is OtaUpdateState.ReadyToInstall -> "Ready to install ${st.release.tagName}"
-                            is OtaUpdateState.Error -> st.message
-                        }
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.SystemUpdate,
-                            title = "Software Update",
-                            subtitle = otaSubtitle,
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.checkForUpdates(silent = false)
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        SettingsActionRow(
-                            icon = Icons.Rounded.PlayCircle,
-                            title = "Replay Onboarding Tour",
-                            subtitle = "Review bit-perfect audio routing and forensic tools guide",
-                            trailingIcon = Icons.Rounded.ChevronRight,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onReplayOnboarding()
-                            }
-                        )
-
-                        GroupRowDivider()
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsRowIcon(icon = Icons.Rounded.Code)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "Credits",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "Developed by Devanarayanan",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = SettingsEmerald
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -839,106 +553,361 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsSectionHeader(title: String) {
-    Text(
-        text = title,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 1.2.sp,
-        color = Color.White.copy(alpha = 0.50f),
-        modifier = Modifier.padding(horizontal = 6.dp)
-    )
-}
-
-@Composable
-private fun GroupedSettingsCard(
-    content: @Composable ColumnScope.() -> Unit
+private fun DacHardwareHeroCard(
+    dacName: String,
+    dacLocked: Boolean,
+    attachedDac: UsbDacInfo?,
+    playbackState: PlaybackControlState,
+    onOpenSignalPath: () -> Unit,
+    onRequestUsbPermission: () -> Unit
 ) {
+    val activeTitle = attachedDac?.productName?.takeIf { it.isNotBlank() }
+        ?: dacName.ifBlank { "Internal Audio Output" }
+    val statusLabel = when {
+        playbackState.activeTier == PlaybackTier.USB_UAC2_EXCLUSIVE && dacLocked -> "USB UAC2 LOCKED"
+        playbackState.activeTier == PlaybackTier.ANDROID_BIT_PERFECT_HAL -> "BIT-PERFECT HAL"
+        dacLocked -> "OBOE EXCLUSIVE"
+        attachedDac?.isAttached == true -> "USB DAC READY"
+        else -> "STANDBY"
+    }
+    val statusColor = if (dacLocked || attachedDac?.isExclusiveClaimed == true) SettingsEmerald else SettingsCyan
+    val needsUsbPerm = attachedDac?.isAttached == true && !attachedDac.hasPermission
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
-        color = Color.White.copy(alpha = 0.06f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f))
+        color = Color(0xD9121B28),
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f))
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            content = content
-        )
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(statusColor.copy(alpha = 0.16f))
+                        .border(1.dp, statusColor.copy(alpha = 0.42f), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (attachedDac?.isAttached == true) Icons.Rounded.Usb else Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(25.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = activeTitle,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (playbackState.sampleRate > 0) {
+                            "Output ${formatShortSpec(playbackState.bitDepth, playbackState.sampleRate)} • DSP ${if (playbackState.dspBypassed) "Bypassed" else "Active"}"
+                        } else {
+                            "Waiting for lossless playback stream"
+                        },
+                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.65f)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(statusColor.copy(alpha = 0.16f))
+                        .border(1.dp, statusColor.copy(alpha = 0.45f), CircleShape)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = statusLabel,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = statusColor
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    onClick = onOpenSignalPath,
+                    modifier = Modifier.weight(1f),
+                    shape = CircleShape,
+                    color = Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                ) {
+                    Text(
+                        text = "Inspect Signal Path",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 9.dp)
+                    )
+                }
+
+                if (needsUsbPerm) {
+                    Button(
+                        onClick = onRequestUsbPermission,
+                        modifier = Modifier.weight(1f),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SettingsEmerald,
+                            contentColor = SettingsObsidian
+                        ),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Grant USB Access",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun GroupRowDivider() {
+private fun OtaVersionRow(
+    otaState: OtaUpdateState,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: (com.flacsentinel.pro.core.model.OtaReleaseInfo) -> Unit,
+    onInstallReady: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SettingsEmerald.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = SettingsEmerald,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Software Update",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
+                )
+                val statusSub = when (otaState) {
+                    OtaUpdateState.Idle -> "Installed v${BuildConfig.VERSION_NAME} (Tap to check GitHub Releases)"
+                    OtaUpdateState.Checking -> "Checking Devan920/flac-sentinel-pro..."
+                    is OtaUpdateState.UpToDate -> "Up to date on v${otaState.currentVersion}"
+                    is OtaUpdateState.UpdateAvailable -> "v${otaState.release.versionName} available"
+                    is OtaUpdateState.Downloading -> "Downloading ${otaState.progressPercent}%..."
+                    is OtaUpdateState.ReadyToInstall -> "Ready to install v${otaState.release.versionName}"
+                    is OtaUpdateState.Error -> otaState.message
+                }
+                Text(
+                    text = statusSub,
+                    fontSize = 11.sp,
+                    color = if (otaState is OtaUpdateState.UpdateAvailable || otaState is OtaUpdateState.ReadyToInstall) {
+                        SettingsEmerald
+                    } else {
+                        Color.White.copy(alpha = 0.58f)
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            when (otaState) {
+                OtaUpdateState.Checking -> {
+                    CircularProgressIndicator(
+                        color = SettingsEmerald,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                is OtaUpdateState.UpdateAvailable -> {
+                    Button(
+                        onClick = { onDownloadUpdate(otaState.release) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SettingsEmerald,
+                            contentColor = SettingsObsidian
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Update", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is OtaUpdateState.ReadyToInstall -> {
+                    Button(
+                        onClick = { onInstallReady(otaState.apkPath) },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SettingsEmerald,
+                            contentColor = SettingsObsidian
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Install", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is OtaUpdateState.UpToDate -> {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Up to date",
+                        tint = SettingsEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                is OtaUpdateState.Downloading -> Unit
+                else -> {
+                    Surface(
+                        onClick = onCheckUpdates,
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Text(
+                            text = "Check",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (otaState is OtaUpdateState.Downloading) {
+            LinearProgressIndicator(
+                progress = { (otaState.progressPercent / 100f).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(CircleShape),
+                color = SettingsEmerald,
+                trackColor = Color.White.copy(alpha = 0.14f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupSection(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.2.sp,
+            color = Color.White.copy(alpha = 0.50f),
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = SettingsCardFill,
+            border = BorderStroke(1.dp, SettingsCardBorder)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = 16.dp),
-        thickness = 1.dp,
-        color = Color.White.copy(alpha = 0.07f)
+        thickness = 0.7.dp,
+        color = SettingsDividerColor
     )
-}
-
-@Composable
-private fun SettingsRowIcon(icon: ImageVector) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(SettingsEmerald.copy(alpha = 0.14f)),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = SettingsEmerald,
-            modifier = Modifier.size(18.dp)
-        )
-    }
 }
 
 @Composable
 private fun SettingsSwitchRow(
-    icon: ImageVector,
     title: String,
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(!checked)
+            }
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SettingsRowIcon(icon = icon)
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White
             )
             Text(
                 text = subtitle,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                color = Color.White.copy(alpha = 0.58f)
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.56f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(it)
+            },
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = SettingsObsidian,
                 checkedTrackColor = SettingsEmerald,
-                checkedBorderColor = Color.Transparent,
-                uncheckedThumbColor = Color.White.copy(alpha = 0.85f),
-                uncheckedTrackColor = Color.White.copy(alpha = 0.16f),
-                uncheckedBorderColor = Color.White.copy(alpha = 0.22f)
+                uncheckedThumbColor = Color.White.copy(alpha = 0.80f),
+                uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                uncheckedBorderColor = Color.White.copy(alpha = 0.25f)
             )
         )
     }
@@ -947,45 +916,83 @@ private fun SettingsSwitchRow(
 @Composable
 private fun SettingsActionRow(
     icon: ImageVector,
+    iconTint: Color,
     title: String,
     subtitle: String,
-    trailingIcon: ImageVector,
-    trailingTint: Color = Color.White.copy(alpha = 0.50f),
+    badge: String? = null,
+    badgeColor: Color = SettingsEmerald,
     onClick: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .springPressScale(interactionSource, pressedScale = 0.985f)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SettingsRowIcon(icon = icon)
-        Column(
+        Box(
             modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(iconTint.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center
         ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White
             )
             Text(
                 text = subtitle,
-                fontSize = 12.sp,
-                color = Color.White.copy(alpha = 0.58f),
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.56f),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }
+
+        if (!badge.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(badgeColor.copy(alpha = 0.16f))
+                    .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = badge,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = badgeColor
+                )
+            }
+        }
+
         Icon(
-            imageVector = trailingIcon,
+            imageVector = Icons.Rounded.ChevronRight,
             contentDescription = null,
-            tint = trailingTint,
-            modifier = Modifier.size(20.dp)
+            tint = Color.White.copy(alpha = 0.40f),
+            modifier = Modifier.size(18.dp)
         )
     }
 }

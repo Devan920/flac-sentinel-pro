@@ -13,6 +13,7 @@
 #include <FLAC/metadata.h>
 #include <FLAC/stream_decoder.h>
 
+#include "AlacDecoder.h"
 #include "CommonUtils.h"
 #include "SimdOps.h"
 #include "WavDecoder.h"
@@ -782,6 +783,15 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
     ctx->stream.attach(fd);
 
     const AudioContainerType container = detectAudioContainerFd(fd);
+    result.codec = [&]() -> std::string {
+        switch (container) {
+            case AudioContainerType::WAV: return "WAV";
+            case AudioContainerType::AIFF: return "AIFF";
+            case AudioContainerType::ALAC: return "ALAC";
+            case AudioContainerType::MP4_LOSSY: return "AAC";
+            default: return "FLAC";
+        }
+    }();
     FLAC__bool ok = 1;
     FLAC__StreamDecoderState decState = FLAC__STREAM_DECODER_END_OF_STREAM;
 
@@ -797,6 +807,29 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
         synth.sample_rate = static_cast<unsigned>(info.sampleRate);
         synth.channels = static_cast<unsigned>(info.channels);
         synth.bits_per_sample = static_cast<unsigned>(info.isFloat ? 32 : info.bitsPerSample);
+        synth.total_samples = info.totalFrames;
+        initContextStreamFormat(ctx.get(), synth);
+        ctx->streaminfoMd5AllZero = true;
+
+        std::vector<float> floatBlock(4096u * static_cast<size_t>(info.channels));
+        while (true) {
+            const size_t got = reader.readFramesFloat(floatBlock.data(), 4096u);
+            if (got == 0) break;
+            processAuditNormalizedSamples(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), info.channels);
+        }
+    } else if (container == AudioContainerType::ALAC || container == AudioContainerType::MP4_LOSSY) {
+        AlacReader reader;
+        if (!reader.open(fd)) {
+            result.verdict = AuditVerdictNative::CRC_ERROR;
+            result.errorMessage = "Corrupt or unsupported ALAC/M4A stream";
+            return result;
+        }
+        const PcmStreamInfo& info = reader.info();
+        result.codec = reader.codecName();
+        FLAC__StreamMetadata_StreamInfo synth{};
+        synth.sample_rate = static_cast<unsigned>(info.sampleRate);
+        synth.channels = static_cast<unsigned>(info.channels);
+        synth.bits_per_sample = static_cast<unsigned>(info.bitsPerSample);
         synth.total_samples = info.totalFrames;
         initContextStreamFormat(ctx.get(), synth);
         ctx->streaminfoMd5AllZero = true;
@@ -1020,6 +1053,8 @@ AuditResultNative FlacAuditorEngine::auditFlacFdImpl(int fd, bool closeFd) {
             result.verdict = AuditVerdictNative::MD5_MISMATCH;
         } else if (result.crcErrorCount > 0) {
             result.verdict = AuditVerdictNative::CRC_ERROR;
+        } else if (container == AudioContainerType::MP4_LOSSY || result.codec == "AAC") {
+            result.verdict = AuditVerdictNative::LOSSY_TRANSCODE_SUSPECT;
         } else if (spectral.isLossyTranscodeSuspect) {
             result.verdict = AuditVerdictNative::LOSSY_TRANSCODE_SUSPECT;
         } else if (spectral.isFakeHiResUpsample) {
@@ -1189,6 +1224,26 @@ SpectrogramResultNative FlacAuditorEngine::generateSpectrogramFdImpl(
             info.sampleRate,
             info.channels,
             info.isFloat ? 32 : info.bitsPerSample,
+            info.totalFrames);
+
+        std::vector<float> floatBlock(4096u * static_cast<size_t>(info.channels));
+        while (true) {
+            const size_t got = reader.readFramesFloat(floatBlock.data(), 4096u);
+            if (got == 0) break;
+            pushSpecNormalizedFrames(ctx.get(), floatBlock.data(), static_cast<uint32_t>(got), info.channels);
+        }
+    } else if (specContainer == AudioContainerType::ALAC || specContainer == AudioContainerType::MP4_LOSSY) {
+        AlacReader reader;
+        if (!reader.open(fd)) {
+            delete[] outMatrix;
+            return {};
+        }
+        const PcmStreamInfo& info = reader.info();
+        initSpecWindows(
+            ctx.get(),
+            info.sampleRate,
+            info.channels,
+            info.bitsPerSample,
             info.totalFrames);
 
         std::vector<float> floatBlock(4096u * static_cast<size_t>(info.channels));

@@ -104,6 +104,7 @@ set(ENGINE_SOURCES
     OboeBitPerfectEngine.cpp
     FlacMetadataTagEngine.cpp
     WavDecoder.cpp
+    AlacDecoder.cpp
 )
 
 set(COMMON_INCLUDE_DIRS
@@ -115,6 +116,7 @@ set(COMMON_INCLUDE_DIRS
     ${taglib_SOURCE_DIR}/taglib
     ${taglib_SOURCE_DIR}/taglib/toolkit
     ${taglib_SOURCE_DIR}/taglib/flac
+    ${taglib_SOURCE_DIR}/taglib/mp4
     ${taglib_SOURCE_DIR}/taglib/ogg
     ${taglib_SOURCE_DIR}/taglib/ogg/vorbis
     ${taglib_SOURCE_DIR}/taglib/mpeg/id3v2
@@ -159,6 +161,7 @@ target_link_libraries(flac_sentinel_native PRIVATE
     z
     log
     android
+    mediandk
     m
     atomic
 )
@@ -189,6 +192,7 @@ target_link_libraries(flac_sentinel_tests PRIVATE
     z
     log
     android
+    mediandk
     m
     atomic
 )

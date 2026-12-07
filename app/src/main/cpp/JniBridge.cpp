@@ -145,11 +145,12 @@ jobject createJavaAuditResult(JNIEnv* env, const AuditResultNative& res) {
     jmethodID ctor = env->GetMethodID(
         resultCls,
         "<init>",
-        "(IIIJIJLjava/lang/String;Ljava/lang/String;ZIFFFLcom/flacsentinel/pro/core/model/AuditVerdict;FFIFLjava/lang/String;)V");
+        "(IIIJIJLjava/lang/String;Ljava/lang/String;ZIFFFLcom/flacsentinel/pro/core/model/AuditVerdict;FFIFLjava/lang/String;Ljava/lang/String;)V");
     if (!ctor) return nullptr;
 
     jstring jStreamMd5 = utf8ToJString(env, res.streaminfoMd5Hex);
     jstring jCompMd5 = utf8ToJString(env, res.computedMd5Hex);
+    jstring jCodec = utf8ToJString(env, res.codec);
     jstring jErr = res.errorMessage.empty() ? nullptr : utf8ToJString(env, res.errorMessage);
 
     jobject obj = env->NewObject(
@@ -173,10 +174,12 @@ jobject createJavaAuditResult(JNIEnv* env, const AuditResultNative& res) {
         static_cast<jfloat>(res.truePeakDbtp),
         static_cast<jint>(res.drScore),
         static_cast<jfloat>(res.drPeakToRmsDb),
+        jCodec,
         jErr);
 
     env->DeleteLocalRef(jStreamMd5);
     env->DeleteLocalRef(jCompMd5);
+    env->DeleteLocalRef(jCodec);
     if (jErr) env->DeleteLocalRef(jErr);
     env->DeleteLocalRef(verdictObj);
     env->DeleteLocalRef(verdictCls);
@@ -633,7 +636,17 @@ Java_com_flacsentinel_pro_core_jni_NativeAudioBridge_nativePollPlaybackTelemetry
         env->SetIntArrayRegion(outInts, 0, 12, ints);
     }
 
-    if (outLongs && env->GetArrayLength(outLongs) >= 4) {
+    if (outLongs && env->GetArrayLength(outLongs) >= 6) {
+        jlong longs[6] = {
+            static_cast<jlong>(t.positionMs),
+            static_cast<jlong>(t.durationMs),
+            static_cast<jlong>(t.positionSamples),
+            static_cast<jlong>(t.totalSamples),
+            static_cast<jlong>(t.gaplessTransitionSeq),
+            static_cast<jlong>(t.naturalEofSeq)
+        };
+        env->SetLongArrayRegion(outLongs, 0, 6, longs);
+    } else if (outLongs && env->GetArrayLength(outLongs) >= 4) {
         jlong longs[4] = {
             static_cast<jlong>(t.positionMs),
             static_cast<jlong>(t.durationMs),

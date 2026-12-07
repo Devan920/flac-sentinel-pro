@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -120,7 +121,8 @@ private object SentinelRoutes {
 
 private enum class PrimaryTab(val route: String, val label: String, val icon: ImageVector) {
     HOME(SentinelRoutes.HOME, "Library", Icons.Rounded.LibraryMusic),
-    FOLDERS(SentinelRoutes.FOLDERS, "Folders", Icons.Rounded.Folder)
+    FOLDERS(SentinelRoutes.FOLDERS, "Folders", Icons.Rounded.Folder),
+    SETTINGS(SentinelRoutes.SETTINGS, "Settings", Icons.Rounded.Settings)
 }
 
 @Composable
@@ -264,7 +266,7 @@ fun SentinelRoot(
             currentRoute == SentinelRoutes.HOME ||
             currentRoute == SentinelRoutes.FOLDERS ||
             currentRoute == SentinelRoutes.SETTINGS
-        val showBottomDock = !isIntroScreen && !isPlayerOrLyrics && currentRoute != SentinelRoutes.SETTINGS
+        val showBottomDock = !isIntroScreen && !isPlayerOrLyrics && currentRoute != SentinelRoutes.SPECTROGRAM
         val showMiniPlayer = currentTrack != null && showBottomDock
         val showWelcomeTopBar = false
 
@@ -371,10 +373,11 @@ fun SentinelRoot(
                                 hasNotificationDot = otaState is OtaUpdateState.UpdateAvailable || dashboardState.cueIssueCount > 0,
                                 bottomInsetPadding = bottomBarReserve,
                                 onGoToFolders = { switchPrimaryTab(navController, SentinelRoutes.FOLDERS) },
-                                onOpenSettings = { navigateSafe(navController, SentinelRoutes.SETTINGS) },
+                                onOpenSettings = { switchPrimaryTab(navController, SentinelRoutes.SETTINGS) },
                                 onOpenNowPlaying = { navigateSafe(navController, SentinelRoutes.NOW_PLAYING) },
                                 onOpenSpectrogram = { track -> openSpectrogramFor(track) },
                                 onOpenDeepAudit = { showDeepAudit = true },
+                                onEditTrackTags = { track -> batchTaggerTracks = listOf(track) },
                                 onShowMessage = ::showMessage
                             )
                         }
@@ -387,7 +390,9 @@ fun SentinelRoot(
                                 onShowMessage = ::showMessage,
                                 onOpenNowPlaying = { navigateSafe(navController, SentinelRoutes.NOW_PLAYING) },
                                 onOpenSpectrogram = { track -> openSpectrogramFor(track) },
-                                onOpenSettings = { navigateSafe(navController, SentinelRoutes.SETTINGS) }
+                                onOpenSettings = { switchPrimaryTab(navController, SentinelRoutes.SETTINGS) },
+                                isAudioPlaying = playbackState.isPlaying,
+                                onEditTrackTags = { track -> batchTaggerTracks = listOf(track) }
                             )
                         }
 
@@ -454,7 +459,41 @@ fun SentinelRoot(
                             )
                         }
 
-                        composable(SentinelRoutes.NOW_PLAYING) {
+                        composable(
+                            route = SentinelRoutes.NOW_PLAYING,
+                            enterTransition = {
+                                slideInVertically(
+                                    animationSpec = spring<IntOffset>(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 380f
+                                    )
+                                ) { fullHeight -> fullHeight } + fadeIn()
+                            },
+                            exitTransition = {
+                                slideOutVertically(
+                                    animationSpec = spring<IntOffset>(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 380f
+                                    )
+                                ) { fullHeight -> fullHeight } + fadeOut()
+                            },
+                            popEnterTransition = {
+                                slideInVertically(
+                                    animationSpec = spring<IntOffset>(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 380f
+                                    )
+                                ) { fullHeight -> fullHeight } + fadeIn()
+                            },
+                            popExitTransition = {
+                                slideOutVertically(
+                                    animationSpec = spring<IntOffset>(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 380f
+                                    )
+                                ) { fullHeight -> fullHeight } + fadeOut()
+                            }
+                        ) {
                             NowPlayingScreen(
                                 viewModel = playerVm,
                                 onBack = { popBackStackSafe(navController) },

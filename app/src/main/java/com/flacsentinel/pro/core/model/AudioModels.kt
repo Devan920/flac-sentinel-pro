@@ -67,6 +67,7 @@ data class AuditResult(
     val truePeakDbtp: Float = 0f,
     val drScore: Int = 0,
     val drPeakToRmsDb: Float = 0f,
+    val codec: String = "FLAC",
     val errorMessage: String? = null
 )
 
@@ -338,8 +339,44 @@ data class TrackUiModel(
     val verdict: AuditVerdict,
     val chromaprint: String,
     val musicBrainzReleaseId: String,
-    val acoustId: String
+    val acoustId: String,
+    val codec: String = ""
 )
+
+@Immutable
+data class AlbumUiModel(
+    val albumKey: String,
+    val title: String,
+    val albumArtist: String,
+    val year: String,
+    val coverArtUri: String,
+    val trackCount: Int,
+    val totalDurationMs: Long,
+    val maxSampleRate: Int,
+    val maxBitDepth: Int,
+    val primaryCodec: String,
+    val verifiedCount: Int,
+    val tracks: List<TrackUiModel>
+)
+
+@Immutable
+data class PlaylistTrackItemUiModel(
+    val entryId: Long,
+    val position: Int,
+    val track: TrackUiModel
+)
+
+@Immutable
+data class PlaylistUiModel(
+    val id: Long,
+    val name: String,
+    val trackCount: Int,
+    val totalDurationMs: Long,
+    val coverArtUris: List<String>,
+    val entries: List<PlaylistTrackItemUiModel>
+) {
+    val tracks: List<TrackUiModel> get() = entries.map { it.track }
+}
 
 @Immutable
 data class LrcLine(
@@ -405,7 +442,9 @@ data class UserSettingsState(
     val otaRepo: String = "",
     val batteryOptimizationPromptDismissed: Boolean = false,
     val onboardingCompleted: Boolean = false,
-    val spectralThresholdKhz: Float = 19.5f
+    val spectralThresholdKhz: Float = 19.5f,
+    val autoGroupAlbums: Boolean = true,
+    val includeLossyM4a: Boolean = false
 )
 
 @Immutable

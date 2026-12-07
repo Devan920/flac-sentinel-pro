@@ -1,9 +1,6 @@
 name: Android OTA Release
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -66,7 +63,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           VERSION_CODE="${{ github.run_number }}"
-          VERSION_NAME="1.0.${{ github.run_number }}"
+          VERSION_NAME="2.0.${{ github.run_number }}"
           ./gradlew :app:assembleRelease \
             -PversionCode="$VERSION_CODE" \
             -PversionName="$VERSION_NAME" \
@@ -85,15 +82,15 @@ jobs:
             echo "ERROR: No release APK found under app/build/outputs/apk/release"
             exit 1
           fi
-          cp "$APK_SRC" "dist/FLAC-Sentinel-Pro-v1.0.${{ github.run_number }}.apk"
+          cp "$APK_SRC" "dist/FLAC-Sentinel-Pro-v2.0.${{ github.run_number }}.apk"
           ls -lh dist/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: FLAC Sentinel Pro v1.0.${{ github.run_number }}
+          tag_name: v2.0.${{ github.run_number }}
+          name: FLAC Sentinel Pro v2.0.${{ github.run_number }}
           generate_release_notes: true
-          files: dist/FLAC-Sentinel-Pro-v1.0.${{ github.run_number }}.apk
+          files: dist/FLAC-Sentinel-Pro-v2.0.${{ github.run_number }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

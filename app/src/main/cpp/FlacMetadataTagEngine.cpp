@@ -19,11 +19,17 @@
 #include <id3v2framefactory.h>
 #include <id3v2tag.h>
 #include <infotag.h>
+#include <mp4coverart.h>
+#include <mp4file.h>
+#include <mp4item.h>
+#include <mp4properties.h>
+#include <mp4tag.h>
 #include <tiostream.h>
 #include <tstring.h>
 #include <wavfile.h>
 #include <xiphcomment.h>
 
+#include "AlacDecoder.h"
 #include "CommonUtils.h"
 #include "WavDecoder.h"
 
@@ -269,10 +275,16 @@ std::optional<std::string> FlacMetadataTagEngine::computeChromaprintFd(
     std::unique_ptr<ChromaprintContext, decltype(freeChroma)> chromaGuard(ctx->chroma, freeChroma);
 
     const AudioContainerType kind = detectAudioContainerFd(fd);
-    if (kind == AudioContainerType::WAV || kind == AudioContainerType::AIFF) {
-        WavAiffReader reader;
-        if (!reader.open(fd)) return std::nullopt;
-        const PcmStreamInfo& info = reader.info();
+    if (kind == AudioContainerType::WAV ||
+        kind == AudioContainerType::AIFF ||
+        kind == AudioContainerType::ALAC ||
+        kind == AudioContainerType::MP4_LOSSY) {
+        WavAiffReader wavReader;
+        AlacReader alacReader;
+        const bool isAlac = (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY);
+        const bool opened = isAlac ? alacReader.open(fd) : wavReader.open(fd);
+        if (!opened) return std::nullopt;
+        const PcmStreamInfo& info = isAlac ? alacReader.info() : wavReader.info();
         if (info.sampleRate <= 0 || info.channels <= 0) return std::nullopt;
         if (chromaprint_start(ctx->chroma, info.sampleRate, info.channels) != 1) {
             return std::nullopt;
@@ -285,7 +297,9 @@ std::optional<std::string> FlacMetadataTagEngine::computeChromaprintFd(
 
         while (fed < maxFrames) {
             const size_t want = static_cast<size_t>(std::min<uint64_t>(4096ULL, maxFrames - fed));
-            const size_t got = reader.readFramesInt32(i32Scratch.data(), want);
+            const size_t got = isAlac
+                ? alacReader.readFramesInt32(i32Scratch.data(), want)
+                : wavReader.readFramesInt32(i32Scratch.data(), want);
             if (got == 0) break;
             const size_t count = got * static_cast<size_t>(info.channels);
             if (effBps > 16) {
@@ -515,6 +529,47 @@ std::optional<TrackMetadataNative> FlacMetadataTagEngine::readFlacTagsFd(
         return meta;
     }
 
+    if (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY) {
+        TrackMetadataNative meta;
+        FdIOStream ioStream(fd, true);
+        TagLib::MP4::File mp4File(&ioStream, true, TagLib::MP4::Properties::Average);
+        if (!mp4File.isValid()) {
+            return std::nullopt;
+        }
+        if (TagLib::MP4::Tag* t = mp4File.tag()) {
+            meta.title = t->title().to8Bit(true);
+            meta.artist = t->artist().to8Bit(true);
+            meta.album = t->album().to8Bit(true);
+            meta.trackNumber = static_cast<int32_t>(t->track());
+            meta.year = t->year() > 0 ? std::to_string(t->year()) : "";
+            meta.genre = t->genre().to8Bit(true);
+            meta.comment = t->comment().to8Bit(true);
+
+            auto itemStr = [t](const char* key) -> std::string {
+                if (!t->contains(key)) return "";
+                const TagLib::StringList sl = t->item(key).toStringList();
+                return sl.isEmpty() ? "" : sl.front().to8Bit(true);
+            };
+            const std::string aArt = itemStr("aART");
+            if (!aArt.empty()) meta.albumArtist = aArt;
+
+            if (t->contains("trkn")) {
+                const auto pair = t->item("trkn").toIntPair();
+                if (pair.first > 0) meta.trackNumber = pair.first;
+                if (pair.second > 0) meta.totalTracks = pair.second;
+            }
+            if (t->contains("disk")) {
+                const auto pair = t->item("disk").toIntPair();
+                if (pair.first > 0) meta.discNumber = pair.first;
+            }
+            const std::string dayStr = itemStr("\251day");
+            if (!dayStr.empty()) meta.year = dayStr;
+            const std::string lyrStr = itemStr("\251lyr");
+            if (!lyrStr.empty()) meta.lrcLyrics = lyrStr;
+        }
+        return meta;
+    }
+
     FdIOStream ioStream(fd, true);
     TagLib::FLAC::File flacFile(&ioStream, TagLib::ID3v2::FrameFactory::instance(), false);
     if (!flacFile.isValid()) {
@@ -576,6 +631,40 @@ bool FlacMetadataTagEngine::writeFlacTagsFd(
     if (fd < 0) return false;
 
     const AudioContainerType kind = detectAudioContainerFd(fd);
+    if (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY) {
+        FdIOStream ioStream(fd, false);
+        TagLib::MP4::File mp4File(&ioStream, false);
+        if (!mp4File.isValid()) return false;
+        TagLib::MP4::Tag* t = mp4File.tag();
+        if (!t) return false;
+        t->setTitle(TagLib::String(metadata.title, TagLib::String::UTF8));
+        t->setArtist(TagLib::String(metadata.artist, TagLib::String::UTF8));
+        t->setAlbum(TagLib::String(metadata.album, TagLib::String::UTF8));
+        t->setGenre(TagLib::String(metadata.genre, TagLib::String::UTF8));
+        t->setComment(TagLib::String(metadata.comment, TagLib::String::UTF8));
+        if (!metadata.albumArtist.empty()) {
+            t->setItem("aART", TagLib::StringList(TagLib::String(metadata.albumArtist, TagLib::String::UTF8)));
+        } else {
+            t->removeItem("aART");
+        }
+        if (metadata.trackNumber > 0) {
+            t->setItem("trkn", TagLib::MP4::Item(metadata.trackNumber, std::max(0, metadata.totalTracks)));
+        }
+        if (metadata.discNumber > 0) {
+            t->setItem("disk", TagLib::MP4::Item(metadata.discNumber, 0));
+        }
+        if (!metadata.year.empty()) {
+            t->setItem("\251day", TagLib::StringList(TagLib::String(metadata.year, TagLib::String::UTF8)));
+        } else {
+            t->removeItem("\251day");
+        }
+        if (!metadata.lrcLyrics.empty()) {
+            t->setItem("\251lyr", TagLib::StringList(TagLib::String(metadata.lrcLyrics, TagLib::String::UTF8)));
+        }
+        if (!mp4File.save()) return false;
+        ::fsync(fd);
+        return true;
+    }
     if (kind == AudioContainerType::WAV || kind == AudioContainerType::AIFF) {
         FdIOStream ioStream(fd, false);
         auto applyCommonTag = [&metadata](TagLib::Tag* t) {
@@ -955,6 +1044,22 @@ std::optional<std::vector<uint8_t>> FlacMetadataTagEngine::extractFlacArtworkFd(
         if (aiffFile.isValid()) {
             auto art = extractFromId3v2(aiffFile.tag());
             if (art.has_value()) return art;
+        }
+        return std::nullopt;
+    }
+    if (kind == AudioContainerType::ALAC || kind == AudioContainerType::MP4_LOSSY) {
+        FdIOStream ioStream(fd, true);
+        TagLib::MP4::File mp4File(&ioStream, false);
+        if (mp4File.isValid() && mp4File.tag() && mp4File.tag()->contains("covr")) {
+            const TagLib::MP4::CoverArtList covers = mp4File.tag()->item("covr").toCoverArtList();
+            for (auto it = covers.begin(); it != covers.end(); ++it) {
+                const TagLib::ByteVector& bv = it->data();
+                if (!bv.isEmpty()) {
+                    std::vector<uint8_t> bytes(bv.size());
+                    std::memcpy(bytes.data(), bv.data(), bv.size());
+                    return bytes;
+                }
+            }
         }
         return std::nullopt;
     }

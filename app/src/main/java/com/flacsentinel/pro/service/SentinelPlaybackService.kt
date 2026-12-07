@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -15,9 +17,12 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -86,6 +91,15 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
     @Volatile
     private var cachedArtworkBitmap: Bitmap? = null
 
+    private var noisyReceiverRegistered = false
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                coordinator.pause()
+            }
+        }
+    }
+
     private val coordinator: SentinelPlaybackCoordinator by lazy {
         val container = applicationContext as? SentinelContainer
         (container?.playbackCoordinator as? SentinelPlaybackCoordinator)
@@ -93,6 +107,37 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
                 context = applicationContext,
                 database = container?.database
             )
+    }
+
+    private val mediaSessionCallback = object : MediaSession.Callback {
+        override fun onMediaButtonEvent(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            mediaButtonEvent: Intent
+        ): Boolean {
+            val keyEvent = IntentCompat.getParcelableExtra(
+                mediaButtonEvent,
+                Intent.EXTRA_KEY_EVENT,
+                KeyEvent::class.java
+            ) ?: return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+
+            val code = keyEvent.keyCode
+            val isSupportedMediaKey = code == KeyEvent.KEYCODE_HEADSETHOOK ||
+                code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                code == KeyEvent.KEYCODE_MEDIA_NEXT ||
+                code == KeyEvent.KEYCODE_MEDIA_PREVIOUS ||
+                code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                code == KeyEvent.KEYCODE_MEDIA_STOP
+            if (!isSupportedMediaKey) {
+                return super.onMediaButtonEvent(session, controllerInfo, mediaButtonEvent)
+            }
+
+            if (keyEvent.action == KeyEvent.ACTION_DOWN) {
+                coordinator.handleMediaButtonKeyEvent(code, keyEvent.repeatCount)
+            }
+            return true
+        }
     }
 
     override fun onCreate() {
@@ -118,10 +163,21 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
         }
 
         val builder = MediaSession.Builder(this, coordinator.media3Player)
+            .setCallback(mediaSessionCallback)
         if (sessionActivity != null) {
             builder.setSessionActivity(sessionActivity)
         }
         mediaSession = builder.build()
+
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            noisyReceiverRegistered = true
+        }
 
         startObservingPlaybackForForeground()
     }
@@ -157,6 +213,10 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
     }
 
     override fun onDestroy() {
+        if (noisyReceiverRegistered) {
+            runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            noisyReceiverRegistered = false
+        }
         notificationObserverJob?.cancel()
         artworkLoadJob?.cancel()
         serviceScope.cancel()
@@ -407,6 +467,10 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
         coordinator.playTrack(track, queueTracks)
     }
 
+    override suspend fun playNext(track: TrackUiModel) {
+        coordinator.playNext(track)
+    }
+
     override suspend fun playRemoteTrack(remoteTrack: RemoteTrackItem) {
         coordinator.playRemoteTrack(remoteTrack)
     }
@@ -434,6 +498,8 @@ class SentinelPlaybackService : MediaSessionService(), PlaybackCoordinator {
     override fun setLufsMatching(enabled: Boolean) = coordinator.setLufsMatching(enabled)
     override fun clearAbComparison() = coordinator.clearAbComparison()
     override fun requestUsbDacPermission() = coordinator.requestUsbDacPermission()
+    override fun handleMediaButtonKeyEvent(keyCode: Int, repeatCount: Int): Boolean =
+        coordinator.handleMediaButtonKeyEvent(keyCode, repeatCount)
 
     companion object {
         private const val PLAYBACK_CHANNEL_ID = "flac_sentinel_playback_channel"
@@ -500,7 +566,7 @@ class SentinelPlaybackCoordinator(
 
     // Pre-allocated zero-alloc telemetry buffers for 120 Hz JNI polling
     private val pollInts = IntArray(16)
-    private val pollLongs = LongArray(4)
+    private val pollLongs = LongArray(6)
     private val pollFloats = FloatArray(6)
     private val pollFft512 = FloatArray(512)
     private val fftPool = Array(4) { FloatArray(512) }
@@ -511,6 +577,33 @@ class SentinelPlaybackCoordinator(
 
     @Volatile
     private var gaplessQueuedTrack: TrackUiModel? = null
+
+    @Volatile
+    private var gaplessQueuedIndex: Int = -1
+
+    @Volatile
+    private var lastObservedGaplessSeq: Long = 0L
+
+    @Volatile
+    private var lastObservedNaturalEofSeq: Long = 0L
+
+    @Volatile
+    private var pendingHookClicks: Int = 0
+    private val hookClickLock = Any()
+    private val flushHookClicksRunnable = Runnable {
+        val clicks = synchronized(hookClickLock) {
+            val c = pendingHookClicks
+            pendingHookClicks = 0
+            c
+        }
+        dispatchMultiClickHookAction(clicks)
+    }
+
+    @Volatile
+    private var cachedAvrcpArtUriKey: String = ""
+
+    @Volatile
+    private var cachedAvrcpArtBytes: ByteArray? = null
 
     @Volatile
     private var userWantsPlayback = false
@@ -644,10 +737,12 @@ class SentinelPlaybackCoordinator(
             _abState.value = AbComparisonState()
             _queue.value = effectiveQueue
             currentQueueIndex = targetIndex
-            _currentTrack.value = effectiveQueue[targetIndex]
-            gaplessQueuedTrack = null
-
             val targetTrack = effectiveQueue[targetIndex]
+            emitCurrentTrackSynchronouslyLocked(targetTrack)
+            gaplessQueuedTrack = null
+            gaplessQueuedIndex = -1
+            syncNativeSequenceBaselines()
+
             val rgDb = computeReplayGainDb(targetTrack)
             val useSingleAtomicPlay =
                 targetTrack.startSample == 0L && targetTrack.endSample <= 0L && rgDb == 0f
@@ -671,6 +766,22 @@ class SentinelPlaybackCoordinator(
                 }
                 userWantsPlayback = false
             }
+            invalidateMedia3State()
+        }
+    }
+
+    override suspend fun playNext(track: TrackUiModel) {
+        ensureInitialized()
+        if (_queue.value.isEmpty() || _currentTrack.value == null || currentQueueIndex < 0) {
+            playTrack(track, listOf(track))
+            return
+        }
+        playbackMutex.withLock {
+            val mutable = _queue.value.toMutableList()
+            val insertAt = (currentQueueIndex + 1).coerceIn(0, mutable.size)
+            mutable.add(insertAt, track)
+            _queue.value = mutable
+            queueNextGaplessTrackLocked(currentQueueIndex)
             invalidateMedia3State()
         }
     }
@@ -1020,6 +1131,130 @@ class SentinelPlaybackCoordinator(
         audioRouter.requestUsbDacPermission(forceReprompt = true)
     }
 
+    override fun handleMediaButtonKeyEvent(keyCode: Int, repeatCount: Int): Boolean {
+        if (repeatCount > 0) return false
+        ensureInitialized()
+        return when (keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                val fireTripleNow = synchronized(hookClickLock) {
+                    pendingHookClicks += 1
+                    mainHandler.removeCallbacks(flushHookClicksRunnable)
+                    if (pendingHookClicks >= 3) {
+                        pendingHookClicks = 0
+                        true
+                    } else {
+                        mainHandler.postDelayed(flushHookClicksRunnable, MULTI_CLICK_WINDOW_MS)
+                        false
+                    }
+                }
+                if (fireTripleNow) {
+                    dispatchMultiClickHookAction(3)
+                }
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                clearPendingHookClicks()
+                skipNext()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                clearPendingHookClicks()
+                skipPrevious()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                clearPendingHookClicks()
+                play()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                clearPendingHookClicks()
+                pause()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                clearPendingHookClicks()
+                userWantsPlayback = false
+                pausedByTransientAudioFocusLoss = false
+                abandonMusicAudioFocus()
+                if (NativeAudioBridge.isNativeLoaded) {
+                    runCatching { NativeAudioBridge.nativeStop() }
+                }
+                _positionMs.value = 0L
+                invalidateMedia3State()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun clearPendingHookClicks() {
+        synchronized(hookClickLock) {
+            pendingHookClicks = 0
+            mainHandler.removeCallbacks(flushHookClicksRunnable)
+        }
+    }
+
+    private fun dispatchMultiClickHookAction(clicks: Int) {
+        when (resolveMediaClickCountAction(clicks)) {
+            MediaHookClickAction.TOGGLE_PLAY_PAUSE -> togglePlayPause()
+            MediaHookClickAction.SKIP_NEXT -> skipNext()
+            MediaHookClickAction.SKIP_PREVIOUS -> skipPrevious()
+            MediaHookClickAction.NONE -> Unit
+        }
+    }
+
+    private fun emitCurrentTrackSynchronouslyLocked(target: TrackUiModel) {
+        _currentTrack.value = target
+        _positionMs.value = 0L
+        _playbackState.value = _playbackState.value.copy(
+            durationMs = target.durationMs.coerceAtLeast(0L),
+            totalSamples = target.totalSamples.coerceAtLeast(0L),
+            sampleRate = target.sampleRate.takeIf { it > 0 } ?: _playbackState.value.sampleRate,
+            bitDepth = target.bitDepth.takeIf { it > 0 } ?: _playbackState.value.bitDepth,
+            channels = target.channels.takeIf { it > 0 } ?: _playbackState.value.channels,
+            bitrateKbps = target.bitrateKbps,
+            sourceMd5Verified = target.md5Match
+        )
+        preloadAvrcpArtworkAsync(target.coverArtUri)
+    }
+
+    private fun syncNativeSequenceBaselines() {
+        if (!NativeAudioBridge.isNativeLoaded) return
+        val ints = IntArray(16)
+        val longs = LongArray(6)
+        val floats = FloatArray(6)
+        if (runCatching { NativeAudioBridge.nativePollPlaybackTelemetry(ints, longs, floats, FloatArray(512)) }.getOrDefault(false)) {
+            lastObservedGaplessSeq = longs[4]
+            lastObservedNaturalEofSeq = longs[5]
+        }
+    }
+
+    private fun preloadAvrcpArtworkAsync(coverUri: String) {
+        if (coverUri.isBlank()) {
+            cachedAvrcpArtUriKey = ""
+            cachedAvrcpArtBytes = null
+            return
+        }
+        if (coverUri == cachedAvrcpArtUriKey && cachedAvrcpArtBytes != null) return
+        scope.launch(Dispatchers.IO) {
+            val bytes = runCatching {
+                val parsed = Uri.parse(coverUri)
+                when (parsed.scheme) {
+                    "file", null -> {
+                        val file = File(parsed.path ?: coverUri)
+                        if (file.exists() && file.length() <= 1024L * 1024L) file.readBytes() else null
+                    }
+                    else -> appContext.contentResolver.openInputStream(parsed)?.use { it.readBytes() }
+                }
+            }.getOrNull()
+            cachedAvrcpArtUriKey = coverUri
+            cachedAvrcpArtBytes = bytes
+            invalidateMedia3State()
+        }
+    }
+
     private suspend fun playTrackAtIndex(index: Int) {
         val q = _queue.value
         if (index !in q.indices) return
@@ -1028,8 +1263,10 @@ class SentinelPlaybackCoordinator(
             activeRemoteStreamJob?.cancel()
             activeRemoteStreamJob = null
             currentQueueIndex = index
-            _currentTrack.value = target
+            emitCurrentTrackSynchronouslyLocked(target)
             gaplessQueuedTrack = null
+            gaplessQueuedIndex = -1
+            syncNativeSequenceBaselines()
 
             val rgDb = computeReplayGainDb(target)
             val useSingleAtomicPlay = target.startSample == 0L && target.endSample <= 0L && rgDb == 0f
@@ -1089,6 +1326,7 @@ class SentinelPlaybackCoordinator(
         if (!NativeAudioBridge.isNativeLoaded) return
         if (!gaplessPlaybackEnabled || _shuffleEnabled.value || _repeatMode.value == RepeatMode.ONE) {
             gaplessQueuedTrack = null
+            gaplessQueuedIndex = -1
             return
         }
         val q = _queue.value
@@ -1101,6 +1339,7 @@ class SentinelPlaybackCoordinator(
         )
         if (nextIdx !in q.indices) {
             gaplessQueuedTrack = null
+            gaplessQueuedIndex = -1
             return
         }
         val nextTrack = q[nextIdx]
@@ -1117,7 +1356,13 @@ class SentinelPlaybackCoordinator(
         } catch (_: Exception) {
             false
         }
-        gaplessQueuedTrack = if (queued) nextTrack else null
+        if (queued) {
+            gaplessQueuedTrack = nextTrack
+            gaplessQueuedIndex = nextIdx
+        } else {
+            gaplessQueuedTrack = null
+            gaplessQueuedIndex = -1
+        }
     }
 
     private fun startTelemetryPollingLoop() {
@@ -1125,8 +1370,6 @@ class SentinelPlaybackCoordinator(
         telemetryPollJob = scope.launch {
             var lastPlaying = false
             var lastPositionMs = -1L
-            var lastTotalSamples = 0L
-            var lastPositionSamples = 0L
             var lastTierIdx = -1
             var lastDacLocked = false
             var lastSlotB = false
@@ -1175,39 +1418,58 @@ class SentinelPlaybackCoordinator(
                     val durMs = pollLongs[1]
                     val posSamples = pollLongs[2]
                     val totalSamples = pollLongs[3]
+                    val gaplessSeq = pollLongs[4]
+                    val naturalEofSeq = pollLongs[5]
 
-                    // Detect gapless C++ track transition
-                    val pendingGapless = gaplessQueuedTrack
-                    if (isPlaying && pendingGapless != null && lastTotalSamples > 0L &&
-                        ((totalSamples != lastTotalSamples && totalSamples > 0L) ||
-                            (lastPositionSamples > lastTotalSamples / 2 && posSamples < lastPositionSamples - sampleRate))
-                    ) {
-                        val nextIdx = currentQueueIndex + 1
-                        if (nextIdx in _queue.value.indices) {
-                            currentQueueIndex = nextIdx
-                            _currentTrack.value = _queue.value[nextIdx]
-                            queueNextGaplessTrackLocked(nextIdx)
-                            invalidateMedia3State()
-                        }
-                    } else if (lastPlaying && !isPlaying && userWantsPlayback &&
-                        lastTotalSamples > 0L && lastPositionSamples >= lastTotalSamples - (sampleRate / 4)
-                    ) {
-                        // Track finished naturally without gapless queue
-                        val nextIdx = resolveNextQueueIndex(
-                            queueSize = _queue.value.size,
-                            currentIndex = currentQueueIndex,
-                            shuffleEnabled = _shuffleEnabled.value,
-                            repeatMode = _repeatMode.value,
-                            isNaturalCompletion = true
-                        )
-                        if (nextIdx in _queue.value.indices) {
-                            skipTrackJob?.cancel()
-                            skipTrackJob = scope.launch(Dispatchers.IO) {
-                                runCatching { playTrackAtIndex(nextIdx) }
+                    // 1. Deterministic C++ gapless transition sync (zero sample-count guesswork!)
+                    if (gaplessSeq > lastObservedGaplessSeq) {
+                        lastObservedGaplessSeq = gaplessSeq
+                        val promotedIndex = gaplessQueuedIndex
+                        val promotedTrack = gaplessQueuedTrack
+                        scope.launch {
+                            playbackMutex.withLock {
+                                val q = _queue.value
+                                val resolvedIdx = when {
+                                    promotedIndex in q.indices -> promotedIndex
+                                    else -> resolveNextQueueIndex(
+                                        queueSize = q.size,
+                                        currentIndex = currentQueueIndex,
+                                        shuffleEnabled = false,
+                                        repeatMode = _repeatMode.value,
+                                        isNaturalCompletion = true
+                                    )
+                                }
+                                if (resolvedIdx in q.indices) {
+                                    currentQueueIndex = resolvedIdx
+                                    val newTrack = promotedTrack ?: q[resolvedIdx]
+                                    emitCurrentTrackSynchronouslyLocked(newTrack)
+                                    gaplessQueuedTrack = null
+                                    gaplessQueuedIndex = -1
+                                    queueNextGaplessTrackLocked(resolvedIdx)
+                                    invalidateMedia3State()
+                                }
                             }
-                        } else {
-                            userWantsPlayback = false
-                            invalidateMedia3State()
+                        }
+                    } else if (naturalEofSeq > lastObservedNaturalEofSeq) {
+                        // 2. Deterministic natural EOF without gapless queue (Shuffle, Repeat ONE, format change, or end of queue)
+                        lastObservedNaturalEofSeq = naturalEofSeq
+                        if (userWantsPlayback) {
+                            val nextIdx = resolveNextQueueIndex(
+                                queueSize = _queue.value.size,
+                                currentIndex = currentQueueIndex,
+                                shuffleEnabled = _shuffleEnabled.value,
+                                repeatMode = _repeatMode.value,
+                                isNaturalCompletion = true
+                            )
+                            if (nextIdx in _queue.value.indices) {
+                                skipTrackJob?.cancel()
+                                skipTrackJob = scope.launch(Dispatchers.IO) {
+                                    runCatching { playTrackAtIndex(nextIdx) }
+                                }
+                            } else {
+                                userWantsPlayback = false
+                                invalidateMedia3State()
+                            }
                         }
                     }
 
@@ -1325,8 +1587,6 @@ class SentinelPlaybackCoordinator(
                         lastUsbGranted = usbGranted
                     }
 
-                    lastPositionSamples = posSamples
-                    lastTotalSamples = totalSamples
                     delay(if (isPlaying) ACTIVE_POLL_INTERVAL_MS else PAUSED_POLL_INTERVAL_MS)
                 } else {
                     delay(PAUSED_POLL_INTERVAL_MS)
@@ -1377,6 +1637,20 @@ class SentinelPlaybackCoordinator(
         }
     }
 
+    private fun resolveShareableArtworkUri(coverArtUri: String): Uri? {
+        if (coverArtUri.isBlank()) return null
+        val parsed = runCatching { Uri.parse(coverArtUri) }.getOrNull() ?: return null
+        if (parsed.scheme == "file" || parsed.scheme == null) {
+            val file = File(parsed.path ?: coverArtUri)
+            if (file.exists()) {
+                return runCatching {
+                    FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+                }.getOrNull()
+            }
+        }
+        return parsed
+    }
+
     internal inner class SentinelSimplePlayer : SimpleBasePlayer(Looper.getMainLooper()) {
 
         fun triggerInvalidateState() {
@@ -1388,8 +1662,14 @@ class SentinelPlaybackCoordinator(
             val currentIdx = currentQueueIndex
             val telem = _telemetry.value
 
-            val playlist = q.map { track ->
-                val artworkUri = track.coverArtUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+            val playlist = q.mapIndexed { idx, track ->
+                val artworkUri = resolveShareableArtworkUri(track.coverArtUri)
+                val isCurrent = (idx == currentIdx)
+                val artBytes = if (isCurrent && track.coverArtUri == cachedAvrcpArtUriKey) {
+                    cachedAvrcpArtBytes
+                } else {
+                    null
+                }
                 val mediaMeta = MediaMetadata.Builder()
                     .setTitle(track.title)
                     .setArtist(track.artist)
@@ -1397,7 +1677,12 @@ class SentinelPlaybackCoordinator(
                     .setAlbumArtist(track.albumArtist.ifBlank { track.artist })
                     .setTrackNumber(track.trackNumber.takeIf { it > 0 })
                     .setTotalTrackCount(track.totalTracks.takeIf { it > 0 })
-                    .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
+                    .apply {
+                        if (artworkUri != null) setArtworkUri(artworkUri)
+                        if (artBytes != null) {
+                            setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        }
+                    }
                     .build()
 
                 val mediaItem = MediaItem.Builder()
@@ -1406,7 +1691,7 @@ class SentinelPlaybackCoordinator(
                     .setMediaMetadata(mediaMeta)
                     .build()
 
-                MediaItemData.Builder("${track.id}_${track.documentUri}")
+                MediaItemData.Builder("${track.id}_${track.documentUri}_$idx")
                     .setMediaItem(mediaItem)
                     .setMediaMetadata(mediaMeta)
                     .setDurationUs(track.durationMs.coerceAtLeast(0L) * 1000L)
@@ -1420,9 +1705,13 @@ class SentinelPlaybackCoordinator(
                     Player.COMMAND_PREPARE,
                     Player.COMMAND_STOP,
                     Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_NEXT,
                     Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS,
                     Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                    Player.COMMAND_SET_REPEAT_MODE,
+                    Player.COMMAND_SET_SHUFFLE_MODE,
                     Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_GET_METADATA,
                     Player.COMMAND_GET_TIMELINE,
@@ -1435,6 +1724,12 @@ class SentinelPlaybackCoordinator(
                 else -> Player.STATE_READY
             }
 
+            val mappedRepeatMode = when (_repeatMode.value) {
+                RepeatMode.OFF -> Player.REPEAT_MODE_OFF
+                RepeatMode.ALL -> Player.REPEAT_MODE_ALL
+                RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+            }
+
             val builder = State.Builder()
                 .setAvailableCommands(commands)
                 .setAudioAttributes(
@@ -1443,6 +1738,8 @@ class SentinelPlaybackCoordinator(
                         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                         .build()
                 )
+                .setRepeatMode(mappedRepeatMode)
+                .setShuffleModeEnabled(_shuffleEnabled.value)
                 .setPlayWhenReady(
                     telem.isPlaying || userWantsPlayback,
                     Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
@@ -1471,6 +1768,31 @@ class SentinelPlaybackCoordinator(
             return immediateVoidFuture()
         }
 
+        override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
+            val mapped = when (repeatMode) {
+                Player.REPEAT_MODE_ALL -> RepeatMode.ALL
+                Player.REPEAT_MODE_ONE -> RepeatMode.ONE
+                else -> RepeatMode.OFF
+            }
+            if (_repeatMode.value != mapped) {
+                _repeatMode.value = mapped
+                gaplessQueuedTrack = null
+                gaplessQueuedIndex = -1
+                invalidateState()
+            }
+            return immediateVoidFuture()
+        }
+
+        override fun handleSetShuffleModeEnabled(shuffleModeEnabled: Boolean): ListenableFuture<*> {
+            if (_shuffleEnabled.value != shuffleModeEnabled) {
+                _shuffleEnabled.value = shuffleModeEnabled
+                gaplessQueuedTrack = null
+                gaplessQueuedIndex = -1
+                invalidateState()
+            }
+            return immediateVoidFuture()
+        }
+
         override fun handlePrepare(): ListenableFuture<*> = immediateVoidFuture()
 
         override fun handleStop(): ListenableFuture<*> {
@@ -1480,6 +1802,7 @@ class SentinelPlaybackCoordinator(
             if (NativeAudioBridge.isNativeLoaded) {
                 runCatching { NativeAudioBridge.nativeStop() }
             }
+            _positionMs.value = 0L
             invalidateState()
             return immediateVoidFuture()
         }
@@ -1489,14 +1812,24 @@ class SentinelPlaybackCoordinator(
             positionMs: Long,
             seekCommand: Int
         ): ListenableFuture<*> {
-            val q = _queue.value
-            if (mediaItemIndex != currentQueueIndex && mediaItemIndex in q.indices) {
-                skipTrackJob?.cancel()
-                skipTrackJob = scope.launch(Dispatchers.IO) {
-                    runCatching { playTrackAtIndex(mediaItemIndex) }
+            when (seekCommand) {
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> skipNext()
+
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> skipPrevious()
+
+                else -> {
+                    val q = _queue.value
+                    if (mediaItemIndex != currentQueueIndex && mediaItemIndex in q.indices) {
+                        skipTrackJob?.cancel()
+                        skipTrackJob = scope.launch(Dispatchers.IO) {
+                            runCatching { playTrackAtIndex(mediaItemIndex) }
+                        }
+                    } else if (positionMs != C.TIME_UNSET) {
+                        seekToMs(positionMs)
+                    }
                 }
-            } else if (positionMs != C.TIME_UNSET) {
-                seekToMs(positionMs)
             }
             return immediateVoidFuture()
         }
@@ -1526,6 +1859,21 @@ class SentinelPlaybackCoordinator(
     companion object {
         private const val ACTIVE_POLL_INTERVAL_MS = 200L // 5 Hz position updates to eliminate UI recomposition storm
         private const val PAUSED_POLL_INTERVAL_MS = 250L // 4 Hz while paused
+        private const val MULTI_CLICK_WINDOW_MS = 320L
+
+        enum class MediaHookClickAction {
+            NONE,
+            TOGGLE_PLAY_PAUSE,
+            SKIP_NEXT,
+            SKIP_PREVIOUS
+        }
+
+        internal fun resolveMediaClickCountAction(clicks: Int): MediaHookClickAction = when {
+            clicks <= 0 -> MediaHookClickAction.NONE
+            clicks == 1 -> MediaHookClickAction.TOGGLE_PLAY_PAUSE
+            clicks == 2 -> MediaHookClickAction.SKIP_NEXT
+            else -> MediaHookClickAction.SKIP_PREVIOUS
+        }
 
         internal fun resolveNextQueueIndex(
             queueSize: Int,

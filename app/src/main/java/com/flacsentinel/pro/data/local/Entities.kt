@@ -2,10 +2,12 @@ package com.flacsentinel.pro.data.local
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.TrackUiModel
+import java.util.Locale
 
 @Entity(
     tableName = "tracks",
@@ -162,6 +164,9 @@ data class TrackEntity(
     @ColumnInfo(name = "verdict")
     val verdict: String = AuditVerdict.PENDING.name,
 
+    @ColumnInfo(name = "codec")
+    val codec: String = "",
+
     @ColumnInfo(name = "audited_at_ms")
     val auditedAtMs: Long = 0L
 ) {
@@ -206,8 +211,21 @@ data class TrackEntity(
         verdict = runCatching { AuditVerdict.valueOf(verdict) }.getOrDefault(AuditVerdict.PENDING),
         chromaprint = chromaprint,
         musicBrainzReleaseId = musicBrainzReleaseId,
-        acoustId = acoustId
+        acoustId = acoustId,
+        codec = codec.ifBlank { inferCodecFromFilename(fileName, documentUri) }
     )
+}
+
+internal fun inferCodecFromFilename(fileName: String, uri: String = ""): String {
+    val candidate = (fileName.ifBlank { uri }).lowercase(Locale.US)
+        .substringBefore('?')
+        .substringBefore('#')
+    return when {
+        candidate.endsWith(".wav") || candidate.endsWith(".wave") -> "WAV"
+        candidate.endsWith(".aiff") || candidate.endsWith(".aif") -> "AIFF"
+        candidate.endsWith(".m4a") || candidate.endsWith(".mp4") -> "ALAC"
+        else -> "FLAC"
+    }
 }
 
 @Entity(
@@ -295,4 +313,53 @@ data class RemoteServerEntity(
     val authToken: String,
     @ColumnInfo(name = "is_enabled")
     val isEnabled: Boolean = true
+)
+
+@Entity(
+    tableName = "playlists",
+    indices = [Index(value = ["updated_at_ms"])]
+)
+data class PlaylistEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    @ColumnInfo(name = "name")
+    val name: String,
+    @ColumnInfo(name = "created_at_ms")
+    val createdAtMs: Long = 0L,
+    @ColumnInfo(name = "updated_at_ms")
+    val updatedAtMs: Long = 0L
+)
+
+@Entity(
+    tableName = "playlist_tracks",
+    foreignKeys = [
+        ForeignKey(
+            entity = PlaylistEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["playlist_id"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = TrackEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["track_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["playlist_id", "position"]),
+        Index(value = ["track_id"])
+    ]
+)
+data class PlaylistTrackEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    @ColumnInfo(name = "playlist_id")
+    val playlistId: Long,
+    @ColumnInfo(name = "track_id")
+    val trackId: Long,
+    @ColumnInfo(name = "position")
+    val position: Int,
+    @ColumnInfo(name = "added_at_ms")
+    val addedAtMs: Long = 0L
 )

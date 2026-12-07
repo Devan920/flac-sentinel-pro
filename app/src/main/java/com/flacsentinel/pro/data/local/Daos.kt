@@ -1,11 +1,13 @@
 package com.flacsentinel.pro.data.local
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 data class LibrarySummaryRow(
@@ -140,4 +142,105 @@ interface RemoteServerDao {
 
     @Query("DELETE FROM remote_servers WHERE id = :id")
     suspend fun deleteServer(id: Long)
+}
+
+data class PlaylistEntryJoinedRow(
+    @androidx.room.ColumnInfo(name = "entry_id")
+    val entryId: Long,
+    @androidx.room.ColumnInfo(name = "playlist_id")
+    val playlistId: Long,
+    @androidx.room.ColumnInfo(name = "position")
+    val position: Int,
+    @Embedded
+    val track: TrackEntity
+)
+
+@Dao
+interface PlaylistDao {
+    @Query("SELECT * FROM playlists ORDER BY updated_at_ms DESC, id DESC")
+    fun observePlaylists(): Flow<List<PlaylistEntity>>
+
+    @Query(
+        """
+        SELECT pt.id AS entry_id, pt.playlist_id AS playlist_id, pt.position AS position, t.*
+        FROM playlist_tracks pt
+        INNER JOIN tracks t ON t.id = pt.track_id
+        ORDER BY pt.playlist_id ASC, pt.position ASC, pt.id ASC
+        """
+    )
+    fun observeAllPlaylistEntriesJoined(): Flow<List<PlaylistEntryJoinedRow>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPlaylist(playlist: PlaylistEntity): Long
+
+    @Query("UPDATE playlists SET name = :name, updated_at_ms = :updatedAtMs WHERE id = :playlistId")
+    suspend fun renamePlaylist(playlistId: Long, name: String, updatedAtMs: Long)
+
+    @Query("UPDATE playlists SET updated_at_ms = :updatedAtMs WHERE id = :playlistId")
+    suspend fun touchPlaylist(playlistId: Long, updatedAtMs: Long)
+
+    @Query("DELETE FROM playlists WHERE id = :playlistId")
+    suspend fun deletePlaylist(playlistId: Long)
+
+    @Query("SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = :playlistId")
+    suspend fun getMaxPosition(playlistId: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPlaylistTracks(entries: List<PlaylistTrackEntity>)
+
+    @Query("DELETE FROM playlist_tracks WHERE id = :entryId")
+    suspend fun deleteEntryById(entryId: Long)
+
+    @Query("SELECT * FROM playlist_tracks WHERE playlist_id = :playlistId ORDER BY position ASC, id ASC")
+    suspend fun getEntriesForPlaylist(playlistId: Long): List<PlaylistTrackEntity>
+
+    @Query("UPDATE playlist_tracks SET position = :position WHERE id = :entryId")
+    suspend fun updateEntryPosition(entryId: Long, position: Int)
+
+    @Transaction
+    suspend fun appendTracks(playlistId: Long, trackIds: List<Long>, nowMs: Long) {
+        if (trackIds.isEmpty()) return
+        var pos = getMaxPosition(playlistId) + 1
+        val entries = trackIds.map { trackId ->
+            PlaylistTrackEntity(
+                playlistId = playlistId,
+                trackId = trackId,
+                position = pos++,
+                addedAtMs = nowMs
+            )
+        }
+        insertPlaylistTracks(entries)
+        touchPlaylist(playlistId, nowMs)
+    }
+
+    @Transaction
+    suspend fun moveTrack(playlistId: Long, fromIndex: Int, toIndex: Int, nowMs: Long) {
+        val current = getEntriesForPlaylist(playlistId).toMutableList()
+        if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) return
+        val moved = current.removeAt(fromIndex)
+        current.add(toIndex, moved)
+        current.forEachIndexed { idx, item ->
+            if (item.position != idx) {
+                updateEntryPosition(item.id, idx)
+            }
+        }
+        touchPlaylist(playlistId, nowMs)
+    }
+
+    @Transaction
+    suspend fun removeEntryAndReindex(entryId: Long, nowMs: Long) {
+        val allPlaylists = getEntriesForPlaylistByEntry(entryId)
+        deleteEntryById(entryId)
+        val playlistId = allPlaylists ?: return
+        val remaining = getEntriesForPlaylist(playlistId)
+        remaining.forEachIndexed { idx, item ->
+            if (item.position != idx) {
+                updateEntryPosition(item.id, idx)
+            }
+        }
+        touchPlaylist(playlistId, nowMs)
+    }
+
+    @Query("SELECT playlist_id FROM playlist_tracks WHERE id = :entryId LIMIT 1")
+    suspend fun getEntriesForPlaylistByEntry(entryId: Long): Long?
 }

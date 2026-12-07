@@ -6,14 +6,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.flacsentinel.pro.core.di.SentinelContainer
+import com.flacsentinel.pro.core.model.AlbumUiModel
 import com.flacsentinel.pro.core.model.AuditVerdict
 import com.flacsentinel.pro.core.model.CueIssueType
 import com.flacsentinel.pro.core.model.ExportFormat
 import com.flacsentinel.pro.core.model.LibrarySummary
+import com.flacsentinel.pro.core.model.PlaylistUiModel
 import com.flacsentinel.pro.core.model.ScanProgress
 import com.flacsentinel.pro.core.model.TrackFilter
 import com.flacsentinel.pro.core.model.TrackUiModel
 import com.flacsentinel.pro.data.local.ScanRootEntity
+import com.flacsentinel.pro.domain.AlbumGrouper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -40,13 +43,25 @@ enum class TrackSortOption(val label: String) {
     VERDICT("Verdict")
 }
 
+enum class LibraryViewSection {
+    ALL_SONGS,
+    ALBUMS,
+    PLAYLISTS,
+    HI_RES,
+    VERIFIED,
+    SUSPECT
+}
+
 @Immutable
 data class DashboardUiState(
     val searchQuery: String = "",
     val selectedFilter: TrackFilter = TrackFilter.ALL,
+    val selectedSection: LibraryViewSection = LibraryViewSection.ALL_SONGS,
     val sortOption: TrackSortOption = TrackSortOption.ALBUM,
     val sortAscending: Boolean = true,
     val tracks: List<TrackUiModel> = emptyList(),
+    val albums: List<AlbumUiModel> = emptyList(),
+    val playlists: List<PlaylistUiModel> = emptyList(),
     val summary: LibrarySummary = LibrarySummary(),
     val scanProgress: ScanProgress = ScanProgress(),
     val scanRoots: List<ScanRootEntity> = emptyList(),
@@ -73,9 +88,11 @@ class DashboardViewModel(
     private val metadataController = container.metadataEnrichmentController
     private val playbackCoordinator = container.playbackCoordinator
     private val reportExporter = container.reportExporter
+    private val settingsController = container.settingsController
 
     private val searchQuery = MutableStateFlow("")
     private val selectedFilter = MutableStateFlow(TrackFilter.ALL)
+    private val selectedSection = MutableStateFlow(LibraryViewSection.ALL_SONGS)
     private val sortState = MutableStateFlow(TrackSortOption.ALBUM to true)
     private val selectedTrackIds = MutableStateFlow<Set<Long>>(emptySet())
     private val isMultiSelectMode = MutableStateFlow(false)
@@ -93,6 +110,24 @@ class DashboardViewModel(
             libraryRepository.observeTracks(query = query, filter = filter)
         }
 
+    private val allTracksForGroupingFlow = combine(
+        searchQuery.debounce(110L),
+        settingsController.settings.map { it.autoGroupAlbums }
+    ) { q, smartGrouping -> q.trim() to smartGrouping }
+        .flatMapLatest { (q, smartGrouping) ->
+            libraryRepository.observeTracks(query = q, filter = TrackFilter.ALL)
+                .map { rows -> AlbumGrouper.groupAlbums(rows, smartGrouping = smartGrouping) }
+        }.flowOn(Dispatchers.Default)
+
+    private val playlistsFilteredFlow = combine(
+        searchQuery.debounce(110L),
+        libraryRepository.observePlaylists()
+    ) { q, playlists ->
+        val trimmed = q.trim()
+        if (trimmed.isBlank()) playlists
+        else playlists.filter { it.name.contains(trimmed, ignoreCase = true) }
+    }.flowOn(Dispatchers.Default)
+
     private val sortedTracksFlow = combine(
         queriedTracksFlow,
         sortState
@@ -105,57 +140,60 @@ class DashboardViewModel(
         issues to sheets.size
     }
 
-    val uiState: StateFlow<DashboardUiState> = combine(
+    private val baseCollectionState = combine(
+        sortedTracksFlow,
+        allTracksForGroupingFlow,
+        playlistsFilteredFlow,
+        libraryRepository.observeSummary(),
+        libraryRepository.scanProgress
+    ) { tracks, albums, playlists, summary, scanProg ->
+        Tuple5(tracks, albums, playlists, summary, scanProg)
+    }
+
+    private val controlCollectionState = combine(
         searchQuery,
         selectedFilter,
+        selectedSection,
         sortState,
-        sortedTracksFlow,
-        libraryRepository.observeSummary(),
-        libraryRepository.scanProgress,
-        libraryRepository.observeScanRoots(),
+        libraryRepository.observeScanRoots()
+    ) { q, filter, section, sort, roots ->
+        Tuple5(q, filter, section, sort, roots)
+    }
+
+    private val auxCollectionState = combine(
         cueCountsFlow,
         metadataController.pendingQueueCount,
         selectedTrackIds,
         isMultiSelectMode,
-        isExporting,
-        isProcessingEnrichment
-    ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        val query = values[0] as String
-        val filter = values[1] as TrackFilter
-        @Suppress("UNCHECKED_CAST")
-        val sort = values[2] as Pair<TrackSortOption, Boolean>
-        @Suppress("UNCHECKED_CAST")
-        val tracks = values[3] as List<TrackUiModel>
-        val summary = values[4] as LibrarySummary
-        val scanProgress = values[5] as ScanProgress
-        @Suppress("UNCHECKED_CAST")
-        val roots = values[6] as List<ScanRootEntity>
-        @Suppress("UNCHECKED_CAST")
-        val cueCounts = values[7] as Pair<Int, Int>
-        val pendingCount = values[8] as Int
-        @Suppress("UNCHECKED_CAST")
-        val selectedIds = values[9] as Set<Long>
-        val multiSelect = values[10] as Boolean
-        val exporting = values[11] as Boolean
-        val enriching = values[12] as Boolean
+        combine(isExporting, isProcessingEnrichment) { e, p -> e to p }
+    ) { cueCounts, pending, ids, multi, (exp, proc) ->
+        Tuple5(cueCounts, pending, ids, multi, exp to proc)
+    }
 
+    val uiState: StateFlow<DashboardUiState> = combine(
+        baseCollectionState,
+        controlCollectionState,
+        auxCollectionState
+    ) { base, ctrl, aux ->
         DashboardUiState(
-            searchQuery = query,
-            selectedFilter = filter,
-            sortOption = sort.first,
-            sortAscending = sort.second,
-            tracks = tracks,
-            summary = summary,
-            scanProgress = scanProgress,
-            scanRoots = roots,
-            cueIssueCount = cueCounts.first,
-            cueTotalCount = cueCounts.second,
-            pendingQueueCount = pendingCount,
-            selectedTrackIds = selectedIds,
-            isMultiSelectMode = multiSelect,
-            isExporting = exporting,
-            isProcessingEnrichment = enriching
+            searchQuery = ctrl.first,
+            selectedFilter = ctrl.second,
+            selectedSection = ctrl.third,
+            sortOption = ctrl.fourth.first,
+            sortAscending = ctrl.fourth.second,
+            tracks = base.first,
+            albums = base.second,
+            playlists = base.third,
+            summary = base.fourth,
+            scanProgress = base.fifth,
+            scanRoots = ctrl.fifth,
+            cueIssueCount = aux.first.first,
+            cueTotalCount = aux.first.second,
+            pendingQueueCount = aux.second,
+            selectedTrackIds = aux.third,
+            isMultiSelectMode = aux.fourth,
+            isExporting = aux.fifth.first,
+            isProcessingEnrichment = aux.fifth.second
         )
     }
         .flowOn(Dispatchers.Default)
@@ -164,6 +202,18 @@ class DashboardViewModel(
             started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = DashboardUiState()
         )
+
+    fun onSectionSelect(section: LibraryViewSection) {
+        selectedSection.value = section
+        selectedFilter.value = when (section) {
+            LibraryViewSection.ALL_SONGS,
+            LibraryViewSection.ALBUMS,
+            LibraryViewSection.PLAYLISTS -> TrackFilter.ALL
+            LibraryViewSection.HI_RES -> TrackFilter.HI_RES_24_BIT
+            LibraryViewSection.VERIFIED -> TrackFilter.VERIFIED_LOSSLESS
+            LibraryViewSection.SUSPECT -> TrackFilter.FAKE_OR_TRANSCODE
+        }
+    }
 
     fun onSearchQueryChange(query: String) {
         searchQuery.value = query
@@ -257,6 +307,82 @@ class DashboardViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun playAll(shuffle: Boolean = false, overrideTracks: List<TrackUiModel>? = null) {
+        val list = overrideTracks?.ifEmpty { null } ?: uiState.value.tracks
+        if (list.isEmpty()) return
+        val ordered = if (shuffle) list.shuffled() else list
+        playTrack(ordered.first(), ordered)
+    }
+
+    fun playAlbum(album: AlbumUiModel, shuffle: Boolean = false) {
+        if (album.tracks.isEmpty()) return
+        val ordered = if (shuffle) album.tracks.shuffled() else album.tracks
+        playTrack(ordered.first(), ordered)
+    }
+
+    fun playPlaylist(playlist: PlaylistUiModel, shuffle: Boolean = false) {
+        val list = playlist.tracks
+        if (list.isEmpty()) return
+        val ordered = if (shuffle) list.shuffled() else list
+        playTrack(ordered.first(), ordered)
+    }
+
+    fun playNext(track: TrackUiModel) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                playbackCoordinator.playNext(track)
+                _events.tryEmit(DashboardEvent.ShowMessage("Queued \"${track.title}\" to play next"))
+            }
+        }
+    }
+
+    fun createPlaylist(name: String, initialTrackIds: List<Long> = emptyList()) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                libraryRepository.createPlaylist(name, initialTrackIds)
+                _events.tryEmit(DashboardEvent.ShowMessage("Playlist \"$name\" created"))
+            }.onFailure { err ->
+                _events.tryEmit(DashboardEvent.ShowMessage("Could not create playlist: ${err.message}"))
+            }
+        }
+    }
+
+    fun renamePlaylist(playlistId: Long, newName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepository.renamePlaylist(playlistId, newName) }
+        }
+    }
+
+    fun deletePlaylist(playlistId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                libraryRepository.deletePlaylist(playlistId)
+                _events.tryEmit(DashboardEvent.ShowMessage("Playlist deleted"))
+            }
+        }
+    }
+
+    fun addTracksToPlaylist(playlistId: Long, trackIds: List<Long>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                libraryRepository.addTracksToPlaylist(playlistId, trackIds)
+                _events.tryEmit(DashboardEvent.ShowMessage("Added to playlist"))
+            }
+        }
+    }
+
+    fun removeTrackFromPlaylist(entryId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepository.removeTrackFromPlaylist(entryId) }
+        }
+    }
+
+    fun movePlaylistTrack(playlistId: Long, fromIndex: Int, toIndex: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepository.movePlaylistTrack(playlistId, fromIndex, toIndex) }
         }
     }
 
@@ -398,3 +524,11 @@ class DashboardViewModel(
         }
     }
 }
+
+private data class Tuple5<A, B, C, D, E>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D,
+    val fifth: E
+)

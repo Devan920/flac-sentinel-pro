@@ -102,6 +102,14 @@ class SettingsViewModel(
         settingsController.setSpectralThresholdKhz(thresholdKhz)
     }
 
+    fun setAutoGroupAlbums(enabled: Boolean) {
+        settingsController.setAutoGroupAlbums(enabled)
+    }
+
+    fun setIncludeLossyM4a(enabled: Boolean) {
+        settingsController.setIncludeLossyM4a(enabled)
+    }
+
     class Factory(private val container: SentinelContainer) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {

@@ -112,6 +112,9 @@ class FlacSentinelApp : Application(), SentinelContainer, ImageLoaderFactory {
             },
             onAutoVerifySpectralChanged = { enabled ->
                 libraryRepositoryImpl.setAutoVerifySpectralIntegrity(enabled)
+            },
+            onIncludeLossyM4aChanged = { enabled ->
+                libraryRepositoryImpl.setIncludeLossyM4a(enabled)
             }
         )
     }

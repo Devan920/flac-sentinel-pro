@@ -44,6 +44,7 @@ struct AuditResultNative {
     float truePeakDbtp = 0.0f;
     int32_t drScore = 0;
     float drPeakToRmsDb = 0.0f;
+    std::string codec = "FLAC";
     std::string errorMessage;
 };
 

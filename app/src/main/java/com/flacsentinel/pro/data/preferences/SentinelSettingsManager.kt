@@ -27,7 +27,9 @@ class SentinelSettingsManager(
     private val onFloatPrecisionChanged: (Boolean) -> Unit = {},
     private val onGaplessChanged: (Boolean) -> Unit = {},
     private val onReplayGainChanged: (Boolean) -> Unit = {},
-    private val onAutoVerifySpectralChanged: (Boolean) -> Unit = {}
+    private val onAutoVerifySpectralChanged: (Boolean) -> Unit = {},
+    private val onAutoGroupAlbumsChanged: (Boolean) -> Unit = {},
+    private val onIncludeLossyM4aChanged: (Boolean) -> Unit = {}
 ) : SettingsController {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -55,7 +57,9 @@ class SentinelSettingsManager(
             batteryOptimizationPromptDismissed = prefs.getBoolean(KEY_BATTERY_PROMPT_DISMISSED, false),
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
             spectralThresholdKhz = prefs.getFloat(KEY_SPECTRAL_THRESHOLD_KHZ, DEFAULT_SPECTRAL_THRESHOLD_KHZ)
-                .coerceIn(15.0f, 22.0f)
+                .coerceIn(15.0f, 22.0f),
+            autoGroupAlbums = prefs.getBoolean(KEY_AUTO_GROUP_ALBUMS, true),
+            includeLossyM4a = prefs.getBoolean(KEY_INCLUDE_LOSSY_M4A, false)
         )
     )
     override val settings: StateFlow<UserSettingsState> = _settings.asStateFlow()
@@ -73,6 +77,8 @@ class SentinelSettingsManager(
         onReplayGainChanged(current.replayGainEnabled)
         onAutoVerifySpectralChanged(current.autoVerifySpectralIntegrity)
         onUsbExclusiveChanged(current.usbExclusiveModeEnabled)
+        onAutoGroupAlbumsChanged(current.autoGroupAlbums)
+        onIncludeLossyM4aChanged(current.includeLossyM4a)
     }
 
     override fun setUsbExclusiveModeEnabled(enabled: Boolean) {
@@ -159,6 +165,18 @@ class SentinelSettingsManager(
         _settings.update { it.copy(spectralThresholdKhz = clamped) }
     }
 
+    override fun setAutoGroupAlbums(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_GROUP_ALBUMS, enabled).apply()
+        _settings.update { it.copy(autoGroupAlbums = enabled) }
+        onAutoGroupAlbumsChanged(enabled)
+    }
+
+    override fun setIncludeLossyM4a(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INCLUDE_LOSSY_M4A, enabled).apply()
+        _settings.update { it.copy(includeLossyM4a = enabled) }
+        onIncludeLossyM4aChanged(enabled)
+    }
+
     private fun sanitizeMaxSampleRate(rate: Int): Int = when (rate) {
         96000, 192000, 384000 -> rate
         else -> 0
@@ -180,6 +198,8 @@ class SentinelSettingsManager(
         private const val KEY_BATTERY_PROMPT_DISMISSED = "battery_prompt_dismissed"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_SPECTRAL_THRESHOLD_KHZ = "spectral_threshold_khz"
+        private const val KEY_AUTO_GROUP_ALBUMS = "auto_group_albums"
+        private const val KEY_INCLUDE_LOSSY_M4A = "include_lossy_m4a"
         const val DEFAULT_STARTUP_VOLUME_PCT = 25
         const val DEFAULT_SPECTRAL_THRESHOLD_KHZ = 19.5f
 

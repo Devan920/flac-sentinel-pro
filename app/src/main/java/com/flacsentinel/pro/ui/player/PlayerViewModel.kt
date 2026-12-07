@@ -9,6 +9,7 @@ import com.flacsentinel.pro.core.model.HardwareVolumeHudEvent
 import com.flacsentinel.pro.core.model.LrcLine
 import com.flacsentinel.pro.core.model.PlaybackControlState
 import com.flacsentinel.pro.core.model.PlaybackTelemetry
+import com.flacsentinel.pro.core.model.PlaylistUiModel
 import com.flacsentinel.pro.core.model.RepeatMode
 import com.flacsentinel.pro.core.model.TrackFilter
 import com.flacsentinel.pro.core.model.TrackUiModel
@@ -45,6 +46,14 @@ class PlayerViewModel(
 
     val availableTracks: StateFlow<List<TrackUiModel>> = libraryRepository
         .observeTracks(query = "", filter = TrackFilter.ALL)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    val playlists: StateFlow<List<PlaylistUiModel>> = libraryRepository
+        .observePlaylists()
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
@@ -95,6 +104,24 @@ class PlayerViewModel(
                 val q = queue.value.ifEmpty { listOf(track) }
                 playbackCoordinator.playTrack(track, q)
             }
+        }
+    }
+
+    fun playNext(track: TrackUiModel) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { playbackCoordinator.playNext(track) }
+        }
+    }
+
+    fun addTrackToPlaylist(playlistId: Long, trackId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepository.addTracksToPlaylist(playlistId, listOf(trackId)) }
+        }
+    }
+
+    fun createPlaylistWithTrack(name: String, trackId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { libraryRepository.createPlaylist(name, listOf(trackId)) }
         }
     }
 
